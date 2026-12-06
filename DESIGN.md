@@ -384,7 +384,8 @@ Implementation details (M4, `mp-pool`):
   remaining budget.
 - **Failures:** a failed startup backs off exponentially (2 s … 30 s) and is
   shown in the status (`last_spawn_error`).
-- **Calibration:** each batch size is measured 3 times, and the median is taken
+- **Calibration:** it waits until no endpoint is building, since a build
+  competes for the CPU; pools fill normally meanwhile. Each batch size is measured 3 times, and the median is taken
   over all samples. A step counts as a slowdown only if it is ≥15% slower **and**
   at least 5 ms slower. With images that start in about 25 ms, single batches
   differed by more than 15% from jitter alone. The same 5 ms allowance applies

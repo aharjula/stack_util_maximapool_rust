@@ -707,10 +707,8 @@ fn tick<S: Spawner>(shared: &Arc<Shared<S>>) -> bool {
             aimd(st, now);
         }
 
-        // 7. Normal spawning.
-        if !matches!(st.calib, Calib::Running { .. } | Calib::Pending { .. })
-            || !any_ready_image(st)
-        {
+        // 7. Normal spawning; paused only while calibration batches run.
+        if !matches!(st.calib, Calib::Running { .. }) {
             let mut order: Vec<String> = st.eps.keys().cloned().collect();
             order.sort_by_key(|n| {
                 let ep = &st.eps[n];
@@ -758,10 +756,6 @@ fn tick<S: Spawner>(shared: &Arc<Shared<S>>) -> bool {
         launch(shared.clone(), name, image, generation, calibrating);
     }
     true
-}
-
-fn any_ready_image<S: Spawner>(st: &State<S>) -> bool {
-    st.eps.values().any(|e| matches!(e.phase, Phase::Ready(_)))
 }
 
 /// Shares the budget: floors first (round-robin by rate), then the rest
@@ -868,6 +862,9 @@ fn calibrate<S: Spawner>(
             };
             if st.starting_total > 0 {
                 return; // let earlier spawns finish for a clean measurement
+            }
+            if st.eps.values().any(|e| matches!(e.phase, Phase::Building)) {
+                return; // image builds would distort the measurement
             }
             if start_batch(st, &name, 2, launches) {
                 st.calib = Calib::Running {

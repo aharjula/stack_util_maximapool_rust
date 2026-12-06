@@ -383,3 +383,20 @@ async fn failing_spawns_back_off() {
     assert!(ep(&p.status(), "e").ready >= 2);
     p.shutdown();
 }
+
+#[tokio::test(start_paused = true)]
+async fn calibration_waits_for_image_builds() {
+    let fake = Fake::new(6, Duration::from_secs(1), 100 * MIB, 1 << 40);
+    let p = pool(&fake, settings(Calibration::Run { max: 16 }, 3, 100 * MIB));
+    p.set_ready("a", "img".into(), None);
+    p.set_building("b", None);
+    wait(30.0).await;
+    let st = p.status();
+    assert!(!st.calibrating);
+    assert_eq!(st.parallel_limit, 2, "not calibrated while b builds");
+    assert_eq!(ep(&st, "a").ready, 3, "pools fill meanwhile");
+    p.set_ready("b", "img".into(), None);
+    wait(60.0).await;
+    assert_eq!(p.status().parallel_limit, 6);
+    p.shutdown();
+}
