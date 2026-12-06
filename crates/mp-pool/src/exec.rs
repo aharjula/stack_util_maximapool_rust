@@ -94,9 +94,12 @@ impl Spawner for ExecSpawner {
             .isolation
             .confine(&mut cmd, &Profile::Worker, std::slice::from_ref(&dir))
             .map_err(|e| err("cannot confine the worker", &e))?;
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| err(&format!("cannot start {program}"), &e))?;
+        let mut child = cmd.spawn().map_err(|e| {
+            err(
+                &format!("cannot start {program}"),
+                &confinement.spawn_error(e),
+            )
+        })?;
         let mut stdin = child.stdin.take().expect("piped stdin");
         let mut stdout = child.stdout.take().expect("piped stdout");
 

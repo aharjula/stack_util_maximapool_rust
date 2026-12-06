@@ -84,7 +84,7 @@ impl Ctx<'_> {
         let out = tokio::time::timeout(Duration::from_secs(60), cmd.output())
             .await
             .map_err(|_| "timed out".to_string())?
-            .map_err(|e| format!("spawn: {e}"))?;
+            .map_err(|e| format!("spawn: {}", guard.spawn_error(e)))?;
         Ok(Run {
             stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
             stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
@@ -437,7 +437,7 @@ async fn kill_check(ctx: &mut Ctx<'_>) -> Outcome {
     };
     let mut child = match cmd.spawn() {
         Ok(c) => c,
-        Err(e) => return Outcome::Fail(format!("spawn: {e}")),
+        Err(e) => return Outcome::Fail(format!("spawn: {}", guard.spawn_error(e))),
     };
     let mut lines = BufReader::new(child.stdout.take().expect("stdout")).lines();
     match tokio::time::timeout(Duration::from_secs(10), lines.next_line()).await {

@@ -19,7 +19,7 @@ pub mod seccomp;
 pub mod uids;
 
 use cgroup::{CgroupLimits, CgroupManager, WorkerCgroup};
-use child::{ChildPlan, MountPlan};
+use child::{ChildPlan, MountPlan, ReportPipe};
 use mp_config::GlobalConfig;
 use mp_config::global::IsolationConfig;
 use serde::Serialize;
@@ -76,6 +76,12 @@ pub trait Confinement: Send + Sync {
     fn oom_killed(&self) -> bool;
     fn uid(&self) -> Option<u32>;
     fn cgroup(&self) -> Option<&Path>;
+    /// Explains a failed `spawn` of the confined command: if a sandbox step
+    /// failed, the error names it ("setting the hostname (sethostname):
+    /// Operation not permitted"). Call it with the error `spawn` returned.
+    fn spawn_error(&self, e: std::io::Error) -> std::io::Error {
+        e
+    }
 }
 
 /// No isolation at all, for tests and tools.
@@ -408,7 +414,7 @@ impl Sandbox {
         let status = cmd
             .status()
             .await
-            .map_err(|e| format!("cannot start a sandboxed process: {e}"))?;
+            .map_err(|e| format!("cannot start a sandboxed process: {}", guard.spawn_error(e)))?;
         drop(guard);
         let _ = std::fs::remove_dir_all(&dir);
         if status.success() {
@@ -440,6 +446,7 @@ impl Isolation for Sandbox {
             uid: None,
             cgroup: None,
             writable: writable.clone(),
+            report: None,
         };
         if let Some(pool) = &inner.uids {
             let uid = pool.acquire().ok_or_else(|| {
@@ -458,8 +465,11 @@ impl Isolation for Sandbox {
         }
 
         let cstr = |p: &Path| CString::new(p.as_os_str().as_bytes()).map_err(std::io::Error::other);
+        let pipe = ReportPipe::new()?;
+        lease.report = Some(pipe.read);
         let mut plan = ChildPlan {
             cgroup_procs_fd: lease.cgroup.as_ref().map(WorkerCgroup::procs_fd),
+            report: Some(pipe.write),
             ..ChildPlan::default()
         };
         if a.mount_namespace {
@@ -522,9 +532,21 @@ struct Lease {
     uid: Option<u32>,
     cgroup: Option<WorkerCgroup>,
     writable: Vec<PathBuf>,
+    /// Read end of the child's report pipe (one descriptor per confinement).
+    report: Option<std::os::fd::OwnedFd>,
 }
 
 impl Confinement for Lease {
+    fn spawn_error(&self, e: std::io::Error) -> std::io::Error {
+        match self.report.as_ref().and_then(child::read_failed_step) {
+            Some(step) => std::io::Error::new(
+                e.kind(),
+                format!("sandbox step failed: {}: {e}", step.describe()),
+            ),
+            None => e,
+        }
+    }
+
     fn kill(&self) {
         if let Some(cg) = &self.cgroup {
             cg.kill();

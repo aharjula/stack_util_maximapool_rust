@@ -567,4 +567,4 @@ Milestone 7 verification (2026-12-06):
   - With `User=root` and `NoNewPrivileges=yes` together, the server lost `CAP_SETUID`. `User=` is gone from the unit.
   - `ProtectHostname=yes` made every worker fail with EPERM (`sandbox-test/sandbox-diag.sh` bisected it). It is gone too.
   - Verified end to end with `sandbox-test/systemd-check.sh`: `Type=notify` readiness and status text, the 7 capabilities with no_new_privs and seccomp, the delegated cgroup with `supervisor/` and `workers/`, the admin socket for the admin group, `systemctl reload` (a broken endpoint fails the reload and leaves the service and other endpoints up), and a clean stop.
-- **Open:** the EPERM message does not say which sandbox step failed. Reporting the step from the forked child would make such failures diagnosable.
+- **Failure reports:** a sandbox failure now names its step. `pre_exec` can only return an errno, so the child first writes the failing step's code to a close-on-exec report pipe. `Confinement::spawn_error` turns it into, for example, "sandbox step failed: setting the hostname (sethostname): Operation not permitted". This costs one descriptor per confinement.

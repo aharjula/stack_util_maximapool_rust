@@ -46,7 +46,7 @@ pub async fn run_with_input(
     let guard = confine
         .isolation
         .confine(&mut cmd, &confine.profile, &confine.writable)?;
-    let mut child = cmd.spawn()?;
+    let mut child = cmd.spawn().map_err(|e| guard.spawn_error(e))?;
     let pid = child.id();
 
     let mut stdin = child.stdin.take().expect("piped stdin");
