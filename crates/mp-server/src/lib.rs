@@ -14,6 +14,7 @@ pub mod build;
 pub mod client;
 pub mod dumps;
 pub mod http;
+pub mod init;
 pub mod metrics;
 pub mod notify;
 pub mod reload;

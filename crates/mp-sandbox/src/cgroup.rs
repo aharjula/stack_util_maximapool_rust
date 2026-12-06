@@ -12,6 +12,13 @@
 //!     workers/            +memory +pids for children
 //!         w-<n>/          one per worker: memory.max, pids.max
 //! ```
+//!
+//! In a container with its own cgroup namespace, `<base>` is the namespace
+//! root, `/sys/fs/cgroup`, which is then the container's cgroup rather than
+//! the host's root. Container runtimes mount it read-only; with
+//! `CAP_SYS_ADMIN` (and no AppArmor profile forbidding mounts) the server
+//! makes that one mount writable. Its own init (PID 1, see the server's
+//! `init` module) moves into `supervisor/` too.
 
 use std::fs;
 use std::io::Write;
@@ -47,7 +54,12 @@ impl CgroupManager {
     pub fn setup() -> Result<Self, String> {
         let base = current_cgroup()?;
         if base == Path::new(CGROUP_ROOT) {
-            return Err("the server runs in the root cgroup; it needs a delegated cgroup (systemd Delegate=yes)".into());
+            // Only non-root cgroups have cgroup.type: this is the root of a
+            // cgroup namespace (a container), not the host's root.
+            if !base.join("cgroup.type").exists() {
+                return Err("the server runs in the root cgroup; it needs a delegated cgroup (systemd Delegate=yes)".into());
+            }
+            make_writable(&base)?;
         }
         Self::setup_at(&base)
     }
@@ -68,10 +80,11 @@ impl CgroupManager {
         // Only this process moves. Anything else sharing the cgroup (a login
         // session under plain sudo, say) must not be touched, so that case
         // is refused below when the controllers cannot be enabled.
+        let init = own_init();
         let others: Vec<String> = fs::read_to_string(base.join("cgroup.procs"))
             .map_err(|e| e.to_string())?
             .split_whitespace()
-            .filter(|p| *p != std::process::id().to_string())
+            .filter(|p| *p != std::process::id().to_string() && !(init && *p == "1"))
             .map(str::to_string)
             .collect();
         if !others.is_empty() {
@@ -83,16 +96,18 @@ impl CgroupManager {
             ));
         }
         mkdir(&supervisor)?;
-        write_file(
-            &supervisor.join("cgroup.procs"),
-            &std::process::id().to_string(),
-        )
-        .map_err(|e| {
-            format!(
-                "cannot move into {}: {e} (is the cgroup delegated to this user?)",
-                supervisor.display()
-            )
-        })?;
+        let mut movers = vec![std::process::id().to_string()];
+        if init {
+            movers.push("1".into());
+        }
+        for pid in movers {
+            write_file(&supervisor.join("cgroup.procs"), &pid).map_err(|e| {
+                format!(
+                    "cannot move {pid} into {}: {e} (is the cgroup delegated to this user?)",
+                    supervisor.display()
+                )
+            })?;
+        }
         write_file(&base.join("cgroup.subtree_control"), "+memory +pids")
             .map_err(|e| format!("cannot enable controllers in {}: {e}", base.display()))?;
         mkdir(&workers)?;
@@ -193,6 +208,67 @@ fn kill_and_remove(path: &Path, wait: Duration) -> bool {
             false
         }
     }
+}
+
+/// Whether PID 1 is this program acting as our init (we are its child).
+fn own_init() -> bool {
+    // SAFETY: getppid has no preconditions.
+    let parent = unsafe { libc::getppid() };
+    parent == 1
+        && std::process::id() != 1
+        && fs::read_link("/proc/1/exe")
+            .ok()
+            .is_some_and(|a| fs::read_link("/proc/self/exe").ok() == Some(a))
+}
+
+/// Clears the read-only flag of the cgroup mount at `dir` (this mount only,
+/// in this mount namespace) if it is set.
+fn make_writable(dir: &Path) -> Result<(), String> {
+    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+    let c =
+        std::ffi::CString::new(dir.as_os_str().as_encoded_bytes()).map_err(|e| e.to_string())?;
+    // SAFETY: valid path and out-pointer.
+    if unsafe { libc::statvfs(c.as_ptr(), &mut st) } != 0 || st.f_flag & libc::ST_RDONLY == 0 {
+        return Ok(());
+    }
+    #[repr(C)]
+    struct MountAttr {
+        attr_set: u64,
+        attr_clr: u64,
+        propagation: u64,
+        userns_fd: u64,
+    }
+    const MOUNT_ATTR_RDONLY: u64 = 0x1;
+    let rw = MountAttr {
+        attr_set: 0,
+        attr_clr: MOUNT_ATTR_RDONLY,
+        propagation: 0,
+        userns_fd: 0,
+    };
+    // SAFETY: valid path and attribute struct of the size passed.
+    let r = unsafe {
+        libc::syscall(
+            libc::SYS_mount_setattr,
+            libc::AT_FDCWD,
+            c.as_ptr(),
+            0,
+            &rw as *const MountAttr,
+            std::mem::size_of::<MountAttr>(),
+        )
+    };
+    if r != 0 {
+        return Err(format!(
+            "{} is mounted read-only and cannot be made writable: {} (in a container: add CAP_SYS_ADMIN and \
+             allow mounts, e.g. docker run --cap-add SYS_ADMIN --security-opt apparmor=unconfined)",
+            dir.display(),
+            std::io::Error::last_os_error()
+        ));
+    }
+    tracing::info!(
+        "made the container's cgroup mount {} writable",
+        dir.display()
+    );
+    Ok(())
 }
 
 fn current_cgroup() -> Result<PathBuf, String> {

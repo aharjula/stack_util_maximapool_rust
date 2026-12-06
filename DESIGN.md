@@ -356,6 +356,19 @@ process moves into `supervisor/`. If anything else shares the cgroup (e.g. a
 login session under plain `sudo`), cgroups are refused with an explanation;
 use `systemd-run --scope -p Delegate=yes` for manual runs.
 
+In a container with its own cgroup namespace (Docker's default on cgroup
+v2), the server's cgroup is the namespace root `/sys/fs/cgroup`. It is
+accepted when it is not the host's root (it has `cgroup.type`). If the
+runtime mounted it read-only, the server clears the read-only flag of that
+one mount with `mount_setattr`, which needs `CAP_SYS_ADMIN` and no AppArmor
+mount restriction.
+
+As PID 1 (in a container) the server forks first. PID 1 stays a minimal init
+that reaps orphans and forwards signals to the server, and exits with its
+status. `docker --init` cannot be used instead: tini would share the
+container's cgroup. The server's own init is recognised (same executable,
+its parent) and moves into `supervisor/` with it.
+
 Limits per profile:
 
 | | memory.max | pids.max | NOFILE | FSIZE | CPU |

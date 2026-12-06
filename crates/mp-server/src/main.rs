@@ -113,6 +113,9 @@ fn main() -> ExitCode {
         let Some(cfg) = load_config(&cli.config) else {
             return ExitCode::FAILURE;
         };
+        if let Some(code) = mp_server::init::fork_if_pid1() {
+            return code;
+        }
         return serve::serve(cfg, &cli.config);
     }
     let socket = |explicit: &Option<PathBuf>| -> Option<PathBuf> {
