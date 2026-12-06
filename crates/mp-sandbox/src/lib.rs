@@ -114,6 +114,19 @@ pub trait Confinement: Send + Sync {
     }
 }
 
+/// The failure a child wrote to its report pipe, as "what: why".
+fn report_failure(read: &std::os::fd::OwnedFd) -> Option<String> {
+    let (step, errno) = child::read_failure(read)?;
+    Some(match errno {
+        Some(e) => format!(
+            "{}: {}",
+            step.describe(),
+            std::io::Error::from_raw_os_error(e)
+        ),
+        None => step.describe().to_string(),
+    })
+}
+
 fn home_env(writable: &[PathBuf]) -> Vec<(String, String)> {
     writable
         .first()
@@ -127,9 +140,17 @@ fn home_env(writable: &[PathBuf]) -> Vec<(String, String)> {
 /// No isolation at all, for tests and tools.
 pub struct NoIsolation;
 
-struct Unconfined;
+/// No confinement; for a fork spawner's child it keeps the report pipe, so
+/// that a failure still names its step.
+#[derive(Default)]
+struct Unconfined {
+    report: Option<std::os::fd::OwnedFd>,
+}
 
 impl Confinement for Unconfined {
+    fn failed_step(&self) -> Option<String> {
+        report_failure(self.report.as_ref()?)
+    }
     fn kill(&self) {}
     fn oom_killed(&self) -> bool {
         false
@@ -152,7 +173,7 @@ impl Isolation for NoIsolation {
         if let Some(home) = writable.first() {
             cmd.env("HOME", home).env("TMPDIR", home);
         }
-        Ok(Box::new(Unconfined))
+        Ok(Box::new(Unconfined::default()))
     }
 
     fn confine_fork(
@@ -163,7 +184,9 @@ impl Isolation for NoIsolation {
     ) -> std::io::Result<(Box<dyn Confinement>, ForkPlan)> {
         let pipe = ReportPipe::new()?;
         Ok((
-            Box::new(Unconfined),
+            Box::new(Unconfined {
+                report: Some(pipe.read),
+            }),
             ForkPlan {
                 ops: "()".into(),
                 fds: vec![pipe.write],
@@ -649,15 +672,7 @@ struct Lease {
 
 impl Confinement for Lease {
     fn failed_step(&self) -> Option<String> {
-        let (step, errno) = self.report.as_ref().and_then(child::read_failure)?;
-        Some(match errno {
-            Some(e) => format!(
-                "{}: {}",
-                step.describe(),
-                std::io::Error::from_raw_os_error(e)
-            ),
-            None => step.describe().to_string(),
-        })
+        report_failure(self.report.as_ref()?)
     }
 
     fn spawn_error(&self, e: std::io::Error) -> std::io::Error {

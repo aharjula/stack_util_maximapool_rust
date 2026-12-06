@@ -38,10 +38,12 @@ pub(crate) enum Step {
     SetRlimit,
     NoNewPrivs,
     Seccomp,
+    /// Fork spawner only: the child must be a single thread for the plan.
+    SingleThread,
 }
 
 impl Step {
-    const ALL: [Step; 17] = [
+    const ALL: [Step; 18] = [
         Step::JoinCgroup,
         Step::Unshare,
         Step::ForkPidNamespace,
@@ -59,6 +61,7 @@ impl Step {
         Step::SetRlimit,
         Step::NoNewPrivs,
         Step::Seccomp,
+        Step::SingleThread,
     ];
 
     pub(crate) fn from_code(code: u8) -> Option<Step> {
@@ -85,6 +88,7 @@ impl Step {
             Step::SetRlimit => "setting a resource limit (setrlimit)",
             Step::NoNewPrivs => "setting no_new_privs (prctl)",
             Step::Seccomp => "installing the seccomp filter (prctl)",
+            Step::SingleThread => "making the forked child a single thread for its sandbox",
         }
     }
 }

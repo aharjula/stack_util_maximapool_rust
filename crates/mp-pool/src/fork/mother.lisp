@@ -18,7 +18,15 @@
 ;;; streams and runs OPS, the sandbox plan that the server computed: one
 ;;; (STEP-CODE :OPERATION ARGUMENTS...) per system call, in order. If one
 ;;; fails, the child writes the step code and the errno to the report pipe
-;;; and exits. Otherwise it closes every other descriptor, rebuilds its Lisp
+;;; and exits. The child must be a single thread while it does so: unshare,
+;;; seccomp and no_new_privs act on the calling thread only, and SBCL keeps
+;;; a finalizer thread, which SB-POSIX:FORK restarts on both sides. So the
+;;; child stops it first, checks that it is alone, and starts it again after
+;;; the plan, when a new thread inherits the sandbox. For the same reason
+;;; the fork into a new pid namespace is a plain fork(2): a thread cannot be
+;;; started across that boundary.
+;;;
+;;; Otherwise the child closes every other descriptor, rebuilds its Lisp
 ;;; streams and returns from RUN into the Maxima REPL, exactly like a
 ;;; freshly started image waiting for input. With :exec it executes that
 ;;; program instead, which is how the sandbox conformance checks run
@@ -121,8 +129,10 @@ child restores before it becomes a worker.")
 
 (defun op-fork-pid-namespace (uid gid)
   "The parent becomes the process between us and pid 1 of the new pid
-namespace: it drops to the worker ids, closes everything and waits."
-  (let ((pid (sb-posix:fork)))
+namespace: it drops to the worker ids, closes everything and waits. A plain
+fork(2): SB-POSIX:FORK would restart the finalizer thread in the parent,
+which the kernel refuses once the pid namespace is unshared."
+  (let ((pid (check (libc "fork" sb-alien:int))))
     (when (plusp pid)
       (when uid
         (unless (and (zerop (libc "setgroups" sb-alien:int (sb-alien:unsigned-long 0)
@@ -222,6 +232,23 @@ namespace: it drops to the worker ids, closes everything and waits."
 
 ;;; The child
 
+(defconstant +step-single-thread+ 18 "Step::SingleThread")
+
+(defun thread-count ()
+  (length (directory "/proc/self/task/*/")))
+
+(defun single-thread ()
+  "Fails the plan unless this process is down to exactly one thread. A
+stopped thread has finished its Lisp work when FINALIZER-THREAD-STOP
+returns, but the kernel may list it a moment longer, so wait up to a
+second for it to go."
+  (setf *step* +step-single-thread+)
+  (loop repeat 1000
+        until (= (thread-count) 1)
+        do (sleep 0.001))
+  (unless (= (thread-count) 1)
+    (error 'step-failed :step *step* :errno 0)))
+
 (defun use-standard-streams ()
   "New Lisp streams on descriptors 0 and 1: whatever the mother's streams
 had buffered must not reach the worker."
@@ -247,6 +274,8 @@ had buffered must not reach the worker."
     (handler-case
         (progn
           (libc "close" sb-alien:int (sb-alien:int 3))
+          (sb-impl::finalizer-thread-stop)
+          (single-thread)
           (sb-posix:setsid)
           (libc "dup2" sb-alien:int (sb-alien:int (aref fds (getf request :stdin)))
                 (sb-alien:int 0))
@@ -259,7 +288,9 @@ had buffered must not reach the worker."
           (setf *step* 9)                 ; Step::Chdir
           (check (libc "chdir" sb-alien:int (sb-alien:c-string (getf request :cwd))))
           (dolist (op (getf request :ops))
-            (run-op op fds)))
+            (run-op op fds))
+          ;; Nothing may have started a thread before the plan was done.
+          (single-thread))
       (error (e)
         (let ((errno (if (typep e 'step-failed) (failed-errno e) 0)))
           (write-octets report (coerce (list (min *step* 255) (min errno 255))
@@ -273,6 +304,7 @@ had buffered must not reach the worker."
     (let ((argv (getf request :exec)))
       (when argv
         (exec-program argv)))
+    (sb-impl::finalizer-thread-start)
     (setf *default-pathname-defaults*
           (pathname (concatenate 'string (string-right-trim "/" (getf request :cwd)) "/")))
     (use-standard-streams)))
@@ -387,7 +419,11 @@ on as a worker."
   (libc "prctl" sb-alien:int (sb-alien:int 1) ; PR_SET_PDEATHSIG
         (sb-alien:unsigned-long 9) (sb-alien:unsigned-long 0)
         (sb-alien:unsigned-long 0) (sb-alien:unsigned-long 0))
+  ;; Capabilities are per thread: lower them with the finalizer thread
+  ;; stopped, so that the one started again inherits the lowered set.
+  (sb-impl::finalizer-thread-stop)
   (keep-capabilities capabilities)
+  (sb-impl::finalizer-thread-start)
   ;; Every page the mother touches is shared with, and so charged to, the
   ;; workers forked after it. With SBCL's default of collecting every 50 MB
   ;; or so, even the little it allocates per request would spread over

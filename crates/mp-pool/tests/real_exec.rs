@@ -176,7 +176,7 @@ async fn spawner_and_pool(fork: bool) {
     let left: Vec<_> = std::fs::read_dir(&tmp)
         .unwrap()
         .map(|e| e.unwrap().path())
-        .filter(|p| p.is_dir() && !p.ends_with("test-mother") && !p.ends_with("check-mother"))
+        .filter(|p| p.is_dir() && !p.to_string_lossy().ends_with("-mother"))
         .collect();
     assert!(left.is_empty(), "{left:?}");
 
@@ -230,6 +230,37 @@ async fn spawner_and_pool(fork: bool) {
         }
         drop(launcher);
         std::fs::remove_dir_all(&scratch).unwrap();
+
+        // A forked worker under that sandbox: unshare, seccomp and
+        // no_new_privs act per thread, so every thread of the worker must
+        // carry them, including the SBCL finalizer thread started again
+        // after the plan.
+        let sandboxed = ExecSpawner::new(
+            tmp.clone(),
+            Arc::new(sandbox.clone()),
+            Duration::from_secs(60),
+        );
+        let image2 = sandboxed.image("sandboxed", manifest.clone(), true);
+        let w = sandboxed.spawn("sandboxed", &image2).await.unwrap();
+        let pid = w.pid().unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let mut threads = 0;
+        for t in std::fs::read_dir(format!("/proc/{pid}/task")).unwrap() {
+            let status = std::fs::read_to_string(t.unwrap().path().join("status")).unwrap();
+            let field = |k: &str| {
+                status
+                    .lines()
+                    .find(|l| l.starts_with(k))
+                    .map(|l| l[k.len()..].trim().to_string())
+            };
+            assert_eq!(field("Seccomp:").as_deref(), Some("2"), "{status}");
+            assert_eq!(field("NoNewPrivs:").as_deref(), Some("1"), "{status}");
+            threads += 1;
+        }
+        eprintln!("forked worker {pid}: {threads} thread(s), all filtered");
+        let r = w.execute(req("6*7;", 10_000)).await;
+        assert!(r.output.contains("42"), "{}", r.output);
+        drop(image2);
 
         // Forked workers are children of the mother, not of this process,
         // and are reaped by it: none may be left as zombies.

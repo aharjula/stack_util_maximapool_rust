@@ -272,7 +272,9 @@ pub struct ExecWorker {
 }
 
 impl ExecWorker {
-    fn pid(&self) -> Option<u32> {
+    /// The process's pid (for a forked worker in a pid namespace, the
+    /// process waiting for it).
+    pub fn pid(&self) -> Option<u32> {
         match &self.process {
             Process::Exec(c) => c.id(),
             Process::Forked { pid, .. } => Some(*pid),

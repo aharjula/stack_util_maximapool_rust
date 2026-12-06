@@ -37,10 +37,11 @@ const START_TIMEOUT: Duration = Duration::from_secs(60);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_BACKOFF: Duration = Duration::from_secs(60);
 
-/// The capabilities the mother keeps (bits 0–31): CAP_DAC_OVERRIDE (to enter
-/// the worker's directory before dropping to its uid), CAP_SETGID,
-/// CAP_SETUID and CAP_SYS_ADMIN (namespaces, mounts, hostname).
-const MOTHER_CAPABILITIES: u32 = (1 << 1) | (1 << 6) | (1 << 7) | (1 << 21);
+/// The capabilities the mother keeps (bits 0–31): CAP_SETGID, CAP_SETUID and
+/// CAP_SYS_ADMIN (namespaces, mounts, hostname). Worker directories are
+/// mode 0755, so entering one before dropping to its uid needs no
+/// CAP_DAC_OVERRIDE.
+const MOTHER_CAPABILITIES: u32 = (1 << 6) | (1 << 7) | (1 << 21);
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ForkError {
