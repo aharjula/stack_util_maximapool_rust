@@ -2,15 +2,21 @@
 //! The `maximapool` command.
 //!
 //! * `check`: load the configuration, resolve the Maxima binaries, discover
-//!   endpoints and fingerprint their sources, without starting anything.
-//! * `build`: probe the Maxima binaries and build (or confirm) each
-//!   endpoint's image.
-//! * `sandbox-check`: report the active isolation layers and verify them.
+//!   the endpoints and fingerprint their sources, without starting any
+//!   process. Useful before the first start and after editing the
+//!   configuration.
+//! * `build [ENDPOINT...] [--force]`: probe the Maxima binaries and build, or
+//!   confirm, each endpoint's image, as the server would at startup.
+//! * `sandbox-check [--fork ENDPOINT]`: report the active isolation layers
+//!   and verify each one from inside a sandbox.
 //! * `serve`: run the server.
-//! * `status`, `reload`: talk to a running server over its admin socket;
-//!   `reload` exits 0 only if every affected endpoint ends up ready.
+//! * `status`, `reload [ENDPOINT...]`: talk to a running server over its admin
+//!   socket; `reload` exits with 0 only if every affected endpoint ends up
+//!   ready.
 //!
-//! Exit code 0 means no errors were found.
+//! Every command takes `--config` (default `/etc/maximapool/maximapool.toml`)
+//! and most take `--json` for machine-readable output. Exit status 0 means no
+//! errors were found.
 
 use clap::{Parser, Subcommand};
 use mp_config::{

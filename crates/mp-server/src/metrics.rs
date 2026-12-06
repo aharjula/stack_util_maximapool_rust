@@ -1,5 +1,17 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Request counters and histograms, and the Prometheus text exposition.
+//! Request counters and histograms, and their Prometheus text exposition at
+//! `GET /metrics`.
+//!
+//! Per endpoint, every evaluation request is counted by its [`Outcome`]:
+//! `ok`, `timeout` (`416`), `memory_limit`, `error`, `unavailable` (the image
+//! failed to build), `queue_timeout` (`503`), `bad_request` and
+//! `unauthorized`. Two histograms record how long requests waited for a
+//! worker and how long the evaluation took. The pool's own state (ready,
+//! starting and in-use workers, targets, memory, the parallel startup limit)
+//! is read from [`mp_pool::Pool::status`] when the metrics are scraped, as
+//! are build information and the active isolation layers. Health checks are
+//! counted separately from requests.
+//! Nothing here records inputs or outputs.
 
 use mp_pool::PoolStatus;
 use std::collections::BTreeMap;

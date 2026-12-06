@@ -1,6 +1,8 @@
 ;;; SPDX-License-Identifier: GPL-3.0-or-later
 ;;;
-;;; The mother of MaximaPool's SBCL fork spawner (DESIGN section 12).
+;;; The mother of MaximaPool's SBCL fork spawner: a running copy of an
+;;; endpoint's saved image that forks Maxima workers on request. The
+;;; server's fork module (mod.rs beside this file) explains why and how.
 ;;;
 ;;; The server starts an endpoint's saved image with a SOCK_SEQPACKET socket
 ;;; as descriptor 3, loads this file and calls RUN. The mother then serves

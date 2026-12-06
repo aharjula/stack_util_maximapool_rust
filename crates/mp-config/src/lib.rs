@@ -1,15 +1,39 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Configuration for MaximaPool.
+//! Configuration for MaximaPool: the global file, the endpoint directories,
+//! and fingerprints of what an endpoint is built from.
 //!
-//! * [`global`]: the global `maximapool.toml`.
-//! * [`endpoint`]: the optional per-endpoint `endpoint.toml`.
-//! * [`discovery`]: scanning the endpoints directory into endpoint sources.
-//! * [`binaries`]: resolving which Maxima binaries to use, including the
-//!   `PATH` fallback when none are configured.
-//! * [`fingerprint`]: content hashing of endpoint sources, used to decide
-//!   when an image must be rebuilt.
+//! The server is configured entirely through files; nothing is changed over
+//! HTTP, and changes take effect at a reload or restart.
 //!
-//! Nothing here starts processes. Probing binaries is the job of `mp-maxima`.
+//! ```text
+//! /etc/maximapool/maximapool.toml     the global configuration
+//! <endpoints_dir>/<name>/             one directory per endpoint, served at /<name>/
+//!     maximalocal.mac                 from the STACK installation's healthcheck page
+//!     stack/                          the STACK source tree (qtype_stack) of that version
+//!         settings.php                lists the Maxima versions STACK supports
+//!         stack/maxima/               STACK's Maxima library, stackmaxima.mac and the rest
+//!     endpoint.toml                   optional per-endpoint settings
+//! /var/lib/maximapool/                state: probe cache, images, calibration, debug dumps
+//! /run/maximapool/                    worker directories and the admin socket
+//! ```
+//!
+//! * [`global`]: `maximapool.toml`: the listen address and TLS, the paths,
+//!   the Maxima binaries and gnuplot, limits, the pool, the isolation layers,
+//!   logging and debug dumps. Every field has a default.
+//! * [`endpoint`]: the optional per-endpoint `endpoint.toml`: pinning a
+//!   Maxima version or Lisp, the libraries to load, gnuplot, the pool floor,
+//!   the timeout cap, HTTP Basic authentication and the spawner.
+//! * [`discovery`]: scanning the endpoints directory into endpoints and their
+//!   sources, reporting broken ones rather than skipping them.
+//! * [`binaries`]: which Maxima binaries to use, including the fallback to
+//!   `maxima` from `PATH` when none are configured.
+//! * [`fingerprint`]: content hashes of an endpoint's sources, the basis for
+//!   deciding whether its image must be rebuilt.
+//! * [`lisp`], [`name`], [`bytesize`]: supported Lisps, valid endpoint names,
+//!   and sizes such as `1GiB` in the configuration.
+//!
+//! Nothing here starts a process; asking the Maxima binaries what they offer
+//! is the job of the `mp-maxima` crate.
 
 pub mod binaries;
 pub mod bytesize;

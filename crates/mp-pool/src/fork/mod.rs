@@ -1,18 +1,70 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! The SBCL fork spawner's mother: one per endpoint image (DESIGN §12).
+//! The SBCL fork spawner's mother: a running copy of an endpoint's image that
+//! forks workers on request.
 //!
-//! The mother is the endpoint's saved image, started with a
-//! `SOCK_SEQPACKET` socket as descriptor 3, which then runs `mother.lisp`.
-//! Each request is one message: the child's sandbox plan as an
-//! s-expression, with its descriptors attached (`SCM_RIGHTS`). The mother
-//! forks and answers with the child's pid; the child applies the plan and
-//! carries on as a worker that waits for input, like a freshly started
-//! image.
+//! Starting a saved SBCL image costs about 30 ms and 13 MB of private memory
+//! per worker, almost all of it spent mapping and touching the image. A child
+//! forked from a process that has already done that is ready in about 5 ms
+//! and shares those pages with it, needing well under 2 MB of its own. The
+//! fork spawner is opt-in (`[pool] spawner = "fork"`, or per endpoint in
+//! `endpoint.toml`) and only used for images that run on SBCL; other Lisps
+//! always use the exec spawner.
 //!
-//! A mother is started on first use and stopped when its image is dropped.
-//! If it cannot be started or stops answering, [`Mother::fork`] reports it
-//! as [`ForkError::Down`] and the caller falls back to the exec spawner; a
-//! new start is tried after a backoff.
+//! # Privileges
+//!
+//! The mother runs as root, because its children must be able to apply the
+//! whole worker sandbox: switch to a worker user id, create namespaces, mount
+//! and join a cgroup. Before it serves any request it gives up every
+//! capability except `CAP_SETUID`, `CAP_SETGID` and `CAP_SYS_ADMIN`, and
+//! asks the kernel to kill it when the server dies. It runs only
+//! the administrator's STACK code from the image and the Lisp code of
+//! `mother.lisp`; it never evaluates a request. Untrusted input reaches only
+//! the children, after they have applied the same sandbox an exec'd worker
+//! gets: worker uid, namespaces, read-only mounts, resource limits,
+//! `no_new_privs`, seccomp and the worker's cgroup.
+//!
+//! # Starting the mother
+//!
+//! The first time an image is used, a throwaway run of the image compiles
+//! `mother.lisp` (built into the server binary) into a fasl file in
+//! `<tmp_dir>/<endpoint>-mother/`. The mother then starts as the image with a
+//! `SOCK_SEQPACKET` socket as descriptor 3, loads the fasl and calls its
+//! `run`, which answers `(:ready PID)` and then serves requests. Loading
+//! compiled code matters: running the compiler inside the mother touched
+//! about 60 MB of the image, and every page the mother touches is no longer
+//! shared cheaply with its children. The mother also collects garbage every
+//! 2 MB instead of SBCL's default 50 MB, so that its own small allocations do
+//! not spread over fresh pages; each child restores the default.
+//!
+//! # One request
+//!
+//! For each worker the server prepares the sandbox exactly as for an exec'd
+//! worker, but instead of applying it in Rust it renders the plan as an
+//! s-expression ([`mp_sandbox::ForkPlan`]) and sends one message: the plan,
+//! the environment, the working directory, and the descriptors as
+//! `SCM_RIGHTS` ancillary data (the failure-report pipe, the worker cgroup's
+//! `cgroup.procs`, and the read and write ends of the worker's standard
+//! input and output). The mother forks and replies `(:forked PID)`. The child
+//! becomes the worker: it makes the descriptors its standard streams, applies
+//! the plan, closes everything else, and returns into the Maxima REPL waiting
+//! for input, like a freshly started image. From there the readiness and
+//! execution protocol is the exec spawner's.
+//!
+//! The mother reaps its children. The server kills a forked worker through a
+//! pidfd opened right after the fork, its process group and its
+//! confinement, as it does for an exec'd worker.
+//!
+//! # Lifetime and failures
+//!
+//! A mother belongs to one [`crate::exec::WorkerImage`] and stops when that
+//! image is dropped, so a reload that replaces the image also replaces the
+//! mother. If the mother cannot be started or stops answering,
+//! [`Mother::fork`] reports [`ForkError::Down`]; the spawner then falls back
+//! to executing the image, and a new start of the mother is tried after a
+//! backoff that doubles up to a minute. A child that fails to apply its plan
+//! reports the step and the errno over the report pipe, which turns into a
+//! spawn error naming that step. The mother's own memory is counted in the
+//! pool's memory budget ([`Mother::memory_bytes`]).
 
 mod check;
 pub use check::ForkLauncher;
@@ -43,6 +95,7 @@ const MAX_BACKOFF: Duration = Duration::from_secs(60);
 /// CAP_DAC_OVERRIDE.
 const MOTHER_CAPABILITIES: u32 = (1 << 6) | (1 << 7) | (1 << 21);
 
+/// Why the mother could not fork a worker.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ForkError {
     /// The mother is not available; the exec spawner should be used.
@@ -56,11 +109,16 @@ pub enum ForkError {
 /// A request's stdio for the child: its stdin read end and stdout write end,
 /// and a separate stderr write end if it should not share stdout.
 pub struct ChildStdio {
+    /// The read end of the worker's standard input.
     pub stdin: OwnedFd,
+    /// The write end of the worker's standard output.
     pub stdout: OwnedFd,
+    /// Its standard error; without one it shares standard output.
     pub stderr: Option<OwnedFd>,
 }
 
+/// The mother process of one endpoint image, started on first use and
+/// stopped when dropped (see the module documentation).
 pub struct Mother {
     endpoint: String,
     argv: Vec<String>,
@@ -87,6 +145,8 @@ struct Running {
 }
 
 impl Mother {
+    /// A mother for `endpoint`'s image described by `manifest`, which keeps
+    /// its compiled code in `dir`. Nothing starts until the first fork.
     pub fn new(endpoint: &str, manifest: &Manifest, dir: &Path) -> Mother {
         Mother {
             endpoint: endpoint.to_string(),

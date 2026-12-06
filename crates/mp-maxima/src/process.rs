@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Running a short-lived Maxima process: feed it a script on stdin, collect
-//! its output, and kill its whole process tree if it overruns.
+//! Running a short-lived, confined Maxima process: feed it a script on
+//! standard input, collect its output, and kill its whole process tree if it
+//! overruns its time limit. Used for probes, image builds and smoke tests;
+//! pool workers are long-lived and handled by the `mp-pool` crate.
 
 use mp_sandbox::{Isolation, Profile};
 use std::path::PathBuf;

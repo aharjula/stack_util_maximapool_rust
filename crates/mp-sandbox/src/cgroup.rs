@@ -1,24 +1,36 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! cgroup v2: one child cgroup per worker for memory/pids limits, OOM
-//! detection and killing the whole process tree.
+//! cgroup v2: one cgroup per worker, for a hard memory limit, detecting
+//! out-of-memory kills, and killing a worker's whole process tree.
 //!
-//! The server must run in a delegated subtree (systemd `Delegate=yes`). Its
-//! own processes are moved into `supervisor/` so that controllers can be
-//! enabled for children (the "no internal processes" rule):
+//! The server must run in a cgroup subtree delegated to it (systemd's
+//! `Delegate=yes`). The kernel only lets a cgroup enable controllers for its
+//! children if it has no processes of its own, so at startup the server moves
+//! itself into `supervisor/` and creates `workers/`:
 //!
 //! ```text
-//! <base>/                 delegated, +memory +pids for children
+//! <base>/                 delegated; +memory +pids for children
 //!     supervisor/         the server
 //!     workers/            +memory +pids for children
-//!         w-<n>/          one per worker: memory.max, pids.max
+//!         w-<n>/          one per worker: memory.max, memory.swap.max = 0,
+//!                         memory.oom.group = 1, pids.max
 //! ```
+//!
+//! A worker is placed in its cgroup by writing to its `cgroup.procs` from the
+//! child before anything else happens. Killing writes `cgroup.kill`, which
+//! reaches every process in the cgroup, including ones that changed their
+//! process group. An out-of-memory kill is read from `memory.events`.
+//!
+//! If anything else shares the server's cgroup (for example a login session
+//! when the server is started with plain `sudo`), the setup is refused with
+//! an explanation; `systemd-run --scope -p Delegate=yes` gives a manual run a
+//! delegated cgroup of its own.
 //!
 //! In a container with its own cgroup namespace, `<base>` is the namespace
 //! root, `/sys/fs/cgroup`, which is then the container's cgroup rather than
-//! the host's root. Container runtimes mount it read-only; with
-//! `CAP_SYS_ADMIN` (and no AppArmor profile forbidding mounts) the server
-//! makes that one mount writable. Its own init (PID 1, see the server's
-//! `init` module) moves into `supervisor/` too.
+//! the host's root (recognised by its `cgroup.type` file). Container runtimes
+//! mount it read-only; with `CAP_SYS_ADMIN` (and no AppArmor profile
+//! forbidding mounts) the server makes that one mount writable. Its own init
+//! (PID 1, see the server's `init` module) moves into `supervisor/` too.
 
 use std::fs;
 use std::io::Write;

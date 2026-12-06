@@ -2,9 +2,15 @@
 //! Content fingerprints, used to decide whether an image must be rebuilt.
 //!
 //! The source part covers the whole `stack/stack/maxima` tree,
-//! `maximalocal.mac` and `settings.php`. Image building (milestone 2) mixes in
-//! the selected binary, the Lisp and the rewrite-logic version through
-//! [`FingerprintBuilder::component`]. Only content counts, never mtimes.
+//! `maximalocal.mac` and `settings.php`, by content only (file names and
+//! bytes, never modification times), so touching a file or copying the tree
+//! does not cause a rebuild while any real change does. Image building adds
+//! further components through [`FingerprintBuilder::component`]: the selected
+//! binary's identity, the Maxima version, the Lisp and its version, the
+//! rewritten `maximalocal.mac`, the libraries and the versions of the rewrite
+//! logic and the image manifest format. The result names the image on disk,
+//! which lets a reload tell an unchanged endpoint from a changed one without
+//! building, and find an earlier image again when a change is undone.
 
 use crate::discovery::EndpointSource;
 use sha2::{Digest, Sha256};

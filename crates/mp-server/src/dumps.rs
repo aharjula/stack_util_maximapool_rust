@@ -1,10 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Opt-in dumps of failed and timed-out requests (`[debug]`).
+//! Opt-in dumps of failed and timed-out requests, for debugging STACK
+//! questions (`[debug]`).
 //!
-//! Inputs contain student answers, so they are never logged; with
-//! `dump_failed_requests` they are written to `<state_dir>/debug-dumps/`,
-//! one private (0600) JSON file per request, keeping at most
-//! `dump_max_count` files and none older than `dump_max_age`.
+//! Inputs contain student answers, which are personal data, so they are never
+//! logged. When `dump_failed_requests` is enabled, a request that timed out,
+//! hit the memory limit or failed is written to
+//! `<state_dir>/debug-dumps/` as one private (mode 0600) JSON file holding the
+//! endpoint, the outcome, the timeout, the `URL_BASE`, the input and the
+//! output. At most `dump_max_count` files are kept, none older than
+//! `dump_max_age`.
 
 use serde::Serialize;
 use std::os::unix::fs::OpenOptionsExt;

@@ -1,17 +1,58 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Startup and reload (DESIGN §4).
+//! Startup and reload: bringing the served endpoints in line with the
+//! configuration on disk.
 //!
-//! Both run [`Server::reconcile`]: discover the endpoints, decide for each
-//! one what has to happen, and build what needs building, emitting
-//! [`Event`]s on the way. A reload first re-reads the global configuration:
-//! settings that only take effect at start are reported as errors and keep
-//! their old values; the others apply at once.
+//! [`Server::startup`] and [`Server::reload`] run the same reconciliation:
+//! discover the endpoint directories, decide for each endpoint what has to
+//! happen, apply every decision, then build what needs building, reporting
+//! each step as an [`Event`]. At startup the events go to the log; for a
+//! reload they also stream back to the `maximapool reload` client over the
+//! admin socket.
 //!
-//! An endpoint whose image would change stops serving its old image before
-//! any build starts (fail closed): requests queue until the new image is
-//! ready, or get 500 if its build fails. Unchanged endpoints are untouched.
-//! New directories become endpoints; removed ones return 404 once their
-//! in-flight requests are done. Reloads run one at a time.
+//! # The decision per endpoint
+//!
+//! For each endpoint the server computes the fingerprint its image would have
+//! now, without building anything: a hash over the STACK sources, the
+//! `maximalocal.mac`, the selected Maxima binary, version and Lisp, the
+//! rewritten text and the libraries ([`mp_maxima::image::image_fingerprint`]).
+//! That gives an [`Action`] ([`classify`]):
+//!
+//! * the same fingerprint as the image that serves: *unchanged*, or
+//!   *settings updated* if only authentication, the timeout cap or the floor
+//!   changed, which applies without touching the workers;
+//! * a different fingerprint, or an endpoint that is building or failed:
+//!   rebuild;
+//! * a different spawner (exec or fork): the endpoint goes through the build
+//!   path, which finds its image on disk up to date and starts serving it with
+//!   the new spawner;
+//! * no fingerprint at all (unreadable sources, no suitable Maxima): the
+//!   endpoint fails at once;
+//! * a directory that is new: added and built;
+//! * a directory that is gone: removed; its name answers `404` once its
+//!   in-flight requests are done.
+//!
+//! Every decision is applied before the first build starts, so no endpoint
+//! that is about to change keeps serving its old image while others build.
+//! An endpoint whose image would change stops serving its old image at once
+//! (fail closed): its requests queue until the new image is ready, or get
+//! `500` if the build fails. The old image is never used again. A reload that
+//! undoes a change finds the earlier image on disk and uses it without a
+//! build.
+//!
+//! # The global configuration on reload
+//!
+//! A reload first re-reads `maximapool.toml`. Settings that only take effect
+//! at start (the listen address, TLS, the paths, the admin socket, the
+//! isolation layers, logging, and the limits the sandbox derives its resource
+//! limits from) keep their old values and are reported as errors, so the
+//! reload exits with failure and the administrator knows a restart is needed.
+//! Everything else (the Maxima binaries, gnuplot, the pool settings, request
+//! defaults, the ready-worker age, the number of concurrent builds and the
+//! debug settings) applies at once ([`restart_only_changes`],
+//! [`effective_config`]).
+//!
+//! Reloads run one at a time; a reload sent while the startup builds still
+//! run waits for them. A reload keeps going if its client disconnects.
 
 use crate::app::{App, EndpointInfo, ImageInfo, RequestSettings};
 use crate::build::Builder;

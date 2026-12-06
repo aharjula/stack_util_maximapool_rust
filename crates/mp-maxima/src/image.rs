@@ -1,11 +1,44 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Building and smoke-testing saved Lisp images, following STACK's
-//! `connectorhelper.class.php`.
+//! Building and smoke-testing saved Lisp images, following what STACK's own
+//! `connectorhelper.class.php` does for its "optimised" Maxima.
 //!
-//! State layout under `<state_dir>/<endpoint>/`:
+//! # Building
+//!
+//! The build loads `maximalocal-build.mac` into the selected Maxima: the
+//! directory functions, the rewritten `maximalocal.mac`,
+//! `load("stackmaxima.mac")` (found through the search path that points at
+//! the endpoint's STACK sources), the Maxima libraries, and a final print of
+//! a marker. A missing marker means loading failed. (The file name avoids a
+//! second dot, because Maxima's `load` would otherwise choose its Lisp
+//! loader.) Then the Lisp saves its state:
+//!
+//! * SBCL: `sb-ext:save-lisp-and-die` into an executable; workers run it
+//!   directly.
+//! * GCL: `si::save-system`; workers run the saved image with
+//!   `-eval '(cl-user::run)'`.
+//! * CLISP: `ext:saveinitmem` into a memory image; workers run the CLISP
+//!   runtime (`lisp.run`) with `-M <image>`.
+//!
+//! The build runs under the same sandbox as workers, with more generous
+//! limits, and with a time limit (`limits.build_timeout`, default five
+//! minutes).
+//!
+//! # The smoke test
+//!
+//! A new image must pass all of these before it serves:
+//!
+//! * it starts, and runs STACK's per-process setup;
+//! * `MAXIMA_VERSION_STR` is the version that was selected;
+//! * `stackmaximaversion` matches the endpoint's `stackmaxima.mac`;
+//! * a trivial `plot(...)` produces an SVG file in the output directory,
+//!   which proves that gnuplot works inside the sandbox.
+//!
+//! # State on disk
+//!
+//! Under `<state_dir>/<endpoint>/`:
 //!
 //! ```text
-//! .lock                      held while building
+//! .lock                      held while building, so two builds never collide
 //! logs/                      the "logs" search path of maximalocal.mac
 //! images/<fp>-<time>/        one image directory per build
 //!     maximalocal-build.mac  what was loaded before saving
@@ -16,6 +49,14 @@
 //! images/failed/             the most recent failed build, for inspection
 //! current -> images/<...>    switched atomically after success
 //! ```
+//!
+//! `<fp>` is the start of the image's fingerprint
+//! ([`image_fingerprint`]). An image with the right fingerprint and a
+//! manifest is reused without building. After `current` has been switched to
+//! a new image, older ones are deleted; processes still running from them
+//! keep their files until they exit. The [`Manifest`] records how to run the
+//! image: its command line, environment, the Maxima and Lisp versions and the
+//! fingerprint.
 
 use crate::MaximaVersion;
 use crate::probe::{Probe, binary_identity};

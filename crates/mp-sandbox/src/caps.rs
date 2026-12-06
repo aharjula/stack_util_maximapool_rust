@@ -1,5 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Reading the process's effective capabilities.
+//! Linux capabilities: reading the server's own, and dropping the ones the
+//! active isolation layers do not need.
+//!
+//! The server starts as root and keeps only what its layers use (see
+//! [`retain_only`]): the bounding set is reduced first (which needs
+//! `CAP_SETPCAP`), the ambient and inheritable sets are cleared, and the
+//! effective and permitted sets are reduced to the list. Capabilities belong
+//! to threads, so this must happen while the process has only one, before
+//! the async runtime starts; the status page lists the capabilities kept.
 
 pub const CAP_CHOWN: u32 = 0;
 pub const CAP_DAC_OVERRIDE: u32 = 1;

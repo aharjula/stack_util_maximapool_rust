@@ -1,11 +1,27 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! The admin socket (DESIGN §4): a Unix socket, mode 0660, owned by the
-//! server's user and `admin_group`. File permissions are the access control.
+//! The admin socket: the server's control interface for `maximapool status`
+//! and `maximapool reload`.
 //!
-//! Protocol: the client sends one JSON line, `{"cmd":"status"}` or
-//! `{"cmd":"reload","endpoints":[...]}`; the server answers with
-//! newline-delimited JSON [`Event`]s, the last being `done`. A reload keeps
-//! running if the client goes away.
+//! The configuration is never changed over HTTP. Instead the server listens
+//! on a Unix socket (`admin_socket`, by default
+//! `/run/maximapool/admin.sock`) with mode 0660, owned by the server's user
+//! and the configured `admin_group`; file permissions are the access control.
+//! Members of that group can see the full status, including endpoints that
+//! require authentication, and start reloads. The requesting user's uid is
+//! logged with every reload event.
+//!
+//! At start, a socket file that still answers means another server is
+//! running, which is an error; a stale file is replaced. The file is removed
+//! when the server exits.
+//!
+//! # Protocol
+//!
+//! The client sends one JSON line, `{"cmd":"status"}` or
+//! `{"cmd":"reload","endpoints":["name",...]}` (an empty list means every
+//! endpoint). The server answers with newline-delimited JSON [`Event`]s:
+//! progress, warnings and errors, the decision for each endpoint, its final
+//! state, and finally `done` with `ok`, which is true only if every affected
+//! endpoint ended up ready.
 
 use crate::reload::{Event, Server, Sink};
 use serde::Deserialize;

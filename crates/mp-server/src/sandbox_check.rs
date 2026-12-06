@@ -1,7 +1,22 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! `maximapool sandbox-check`: shows which isolation layers are active and
-//! proves them with the conformance checks; with `--fork ENDPOINT`, also
-//! through that endpoint's fork spawner mother (DESIGN §12).
+//! proves each of them from inside a sandbox.
+//!
+//! The checks of [`mp_sandbox::conformance`] run small shell scripts confined
+//! exactly like a worker and inspect what they can see and do: the user id,
+//! the read-only file system, the namespaces, the seccomp filter, the
+//! resource limits, the cgroup, and that killing a worker reaches all its
+//! processes. Run it after installing and after changing `[isolation]`.
+//!
+//! With `--fork ENDPOINT`, the same checks also run through that endpoint's
+//! SBCL fork spawner: its image is started as a mother process, which forks a
+//! child that applies the worker sandbox and then executes the check script.
+//! That proves the sandbox that forked workers get, which is set up by Lisp
+//! code in the mother's child rather than by the server.
+//!
+//! The command needs the same privileges as the server; to check cgroups it
+//! needs a delegated cgroup of its own (for example through
+//! `systemd-run --scope -p Delegate=yes`).
 
 use mp_config::GlobalConfig;
 use mp_sandbox::conformance::{self, Outcome};

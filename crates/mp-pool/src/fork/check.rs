@@ -1,7 +1,18 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! The sandbox conformance checks through a mother: each check script is
-//! started by a forked child that applies its plan and then executes the
-//! script, so the checks prove the sandbox the fork spawner's workers get.
+//! The sandbox conformance checks through a mother.
+//!
+//! [`mp_sandbox::conformance`] proves each isolation layer by running small
+//! shell scripts inside the sandbox. [`ForkLauncher`] starts each script the
+//! way the fork spawner starts a worker: a child forked by the mother applies
+//! the worker's sandbox plan and then, instead of returning to the Maxima
+//! REPL, executes the script. The checks therefore prove the sandbox that
+//! forked workers get, which is set up by the mother's Lisp code rather than
+//! by the server. `maximapool sandbox-check --fork ENDPOINT` uses this.
+//!
+//! A forked child is not the server's own child, so its exit status cannot be
+//! collected with `wait`. The launcher wraps the script so that it writes its
+//! exit status into its directory, and learns that the process ended from its
+//! pidfd becoming readable.
 
 use super::{ChildStdio, Mother};
 use mp_sandbox::conformance::{Launched, Launcher};
@@ -15,8 +26,12 @@ use tokio::io::Interest;
 use tokio::io::unix::AsyncFd;
 use tokio::net::unix::pipe;
 
+/// A [`Launcher`](mp_sandbox::conformance::Launcher) that starts each
+/// check script through a mother.
 pub struct ForkLauncher {
+    /// The mother of the image under test.
     pub mother: Mother,
+    /// The sandbox whose plan each child applies.
     pub isolation: Arc<dyn Isolation>,
 }
 

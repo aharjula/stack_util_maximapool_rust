@@ -1,9 +1,32 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! The global configuration file, `maximapool.toml`.
 //!
-//! Every field has a default, so an empty file is a valid configuration.
-//! Relative paths are resolved against the directory containing the file.
-//! Unknown keys are rejected so that typos do not pass silently.
+//! Every field has a default, so an empty file is a valid configuration that
+//! serves the endpoints below `/etc/maximapool/endpoints` on
+//! `127.0.0.1:8080` with every isolation layer enabled. Relative paths are
+//! resolved against the directory containing the file. Unknown keys are
+//! rejected, so that a misspelt setting is an error instead of silently
+//! having no effect.
+//!
+//! The sections:
+//!
+//! * top level: `listen`, `[tls]`, `endpoints_dir`, `state_dir`, `tmp_dir`,
+//!   `admin_socket`, `admin_group`, the `[[maxima]]` binaries and `gnuplot`;
+//! * `[limits]`: request timeouts (default 3 s, at most 30 s), how long a
+//!   request may wait for a worker (60 s), image build timeout and
+//!   concurrency, per-worker memory (1 GiB) and process limits, and how long
+//!   a ready worker may wait (1 h);
+//! * `[pool]`: the share of memory for ready workers (half), the default
+//!   floor of ready workers per endpoint (10) and the default spawner. Pool
+//!   sizes and the number of parallel startups are not configured: the
+//!   server finds them itself;
+//! * `[isolation]`: one switch per layer, and the worker uid range;
+//! * `[logging]`: the level (a `tracing` filter, overridden by `RUST_LOG`)
+//!   and the format (text or JSON);
+//! * `[debug]`: opt-in dumps of failed requests.
+//!
+//! On reload, some settings only take effect at a restart; the server's
+//! reload module lists them and reports an attempt to change them.
 
 use crate::{ByteSize, ConfigError};
 use serde::{Deserialize, Serialize};
@@ -135,7 +158,7 @@ impl Default for PoolConfig {
     }
 }
 
-/// How workers are started (DESIGN §8, §12).
+/// How workers are started: see the `mp-pool` crate's `exec` and `fork` modules.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum SpawnerKind {

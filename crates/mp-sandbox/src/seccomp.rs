@@ -1,12 +1,29 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! A seccomp deny-list for Maxima processes.
+//! The seccomp filter: system calls a Maxima process has no use for.
 //!
-//! Denied system calls fail with `EPERM` instead of killing the process, so
-//! Maxima reports an error rather than vanishing. `execve` stays allowed
-//! (gnuplot), as does `personality` (GCL re-executes itself with
-//! `ADDR_NO_RANDOMIZE`). `clone3` returns `ENOSYS`, which makes libc fall back
-//! to `clone`, whose flags can be inspected: namespace creation is denied.
-//! A process of a foreign architecture is killed.
+//! It is a deny-list. Maxima, the Lisps it runs on and gnuplot use a wide and
+//! version-dependent set of system calls, so the filter blocks the calls that
+//! would widen the kernel attack surface or escape the other layers, rather
+//! than listing the allowed ones:
+//!
+//! * tracing and reading other processes (`ptrace`, `process_vm_readv`,
+//!   `process_vm_writev`);
+//! * mounting, in both the old and the new mount API, `unshare`, `setns`, and
+//!   `clone` with namespace flags;
+//! * `bpf`, kernel keyrings, `kexec`, kernel modules, `perf_event_open`,
+//!   `userfaultfd`, file handles, swap, `reboot`, `acct`, `quotactl`,
+//!   `syslog`, `fanotify`, `io_uring`, `vhangup`;
+//! * on x86-64 also `iopl`, `ioperm`, `modify_ldt`, `uselib` and the x32
+//!   ABI.
+//!
+//! Denied calls fail with `EPERM` instead of killing the process, so Maxima
+//! reports an error rather than vanishing. `clone3` fails with `ENOSYS`,
+//! because its flags are in memory the filter cannot inspect; libc then falls
+//! back to `clone`, whose flags it can. `execve` stays allowed (STACK runs
+//! gnuplot for plots), and so does `personality` (GCL re-executes itself with
+//! address-space randomisation turned off). A process of a foreign
+//! architecture is killed. The filter requires `no_new_privs`, which is set
+//! just before it.
 
 use libc::sock_filter;
 

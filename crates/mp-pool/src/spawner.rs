@@ -1,5 +1,18 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! What the pool needs from a way of starting Maxima processes.
+//!
+//! A [`Spawner`] turns an endpoint's image into ready [`Worker`]s. *Ready*
+//! means the process has finished starting, has run STACK's per-process setup
+//! and is waiting for input, so that a request only pays for its own
+//! evaluation. A [`Worker`] is single-use: [`Worker::execute`] consumes it,
+//! and dropping a worker, used or not, must kill all of its processes and
+//! release everything it held. The pool relies on that for its guarantee that
+//! no request sees what an earlier one left behind.
+//!
+//! The request and its result are plain data: an [`ExecRequest`] holds the
+//! Maxima input, the time limit and the optional plot URL base; an
+//! [`ExecResult`] holds the outcome ([`ExecStatus`]), the output text and any
+//! files the evaluation left in the worker's output directory.
 
 use std::future::Future;
 use std::time::Duration;
@@ -15,8 +28,10 @@ pub struct ExecRequest {
     pub url_base: Option<String>,
 }
 
+/// How an evaluation ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExecStatus {
+    /// The output ended with the completion marker, or Maxima exited.
     Completed,
     /// The time limit passed; the output is partial (HTTP 416).
     TimedOut,
@@ -26,15 +41,20 @@ pub enum ExecStatus {
     Failed(String),
 }
 
+/// The outcome of one evaluation.
 #[derive(Debug, Clone)]
 pub struct ExecResult {
+    /// How it ended.
     pub status: ExecStatus,
+    /// What Maxima printed, up to the completion marker (on a timeout, up
+    /// to where it was stopped).
     pub output: String,
     /// Files the evaluation wrote to its output directory (plots), by path
     /// relative to that directory.
     pub files: Vec<(String, Vec<u8>)>,
 }
 
+/// A worker could not be started; the message says why.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("{0}")]
 pub struct SpawnError(pub String);
@@ -43,6 +63,7 @@ pub struct SpawnError(pub String);
 pub trait Spawner: Send + Sync + 'static {
     /// What a worker is started from (for the exec spawner, a manifest).
     type Image: Send + Sync + 'static;
+    /// What [`Spawner::spawn`] returns.
     type Worker: Worker;
 
     /// Starts a worker and waits until it is ready for a request.

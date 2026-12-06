@@ -1,16 +1,115 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! The HTTP interface (DESIGN §3).
+//! The HTTP interface: STACK's evaluation protocol and the read-only pages.
 //!
-//! * `POST /<name>` (or `/<name>/`): STACK's evaluation request, form
-//!   encoded `input`, `timeout` (ms), `ploturlbase`; `version` is ignored.
-//!   200 text/plain or application/zip (`OUTPUT` first, then `/<plot>`),
-//!   416 with the partial output on timeout, 500 on errors, 503 with
-//!   `Retry-After` when no worker became available in time.
-//! * `GET /`, `GET /<name>/` (HTML, or JSON with `Accept: application/json`
-//!   or `?format=json`), `GET /<name>/?health=1` (a real evaluation),
-//!   `GET /metrics`, `GET /healthz`, `GET /readyz`.
+//! The protocol is the one STACK's `connector.server.class.php` speaks to a
+//! Maxima server, and the one goemaxima and the earlier Java MaximaPool
+//! implement, so STACK needs no changes: its Maxima server URL points at
+//! `http://host:port/<name>/`.
 //!
-//! Inputs are never logged.
+//! # Routes
+//!
+//! | Request | Answer |
+//! |---|---|
+//! | `POST /<name>` or `POST /<name>/` | an evaluation, see below |
+//! | `GET /` | an overview of all endpoints; endpoints with authentication show only their name and state |
+//! | `GET /<name>/` | the endpoint's status page: pool sizes, request rate, startup times, memory, its image and build warnings, the active isolation layers. JSON with `Accept: application/json` or `?format=json` |
+//! | `GET /<name>/?health=1` | a real evaluation through the pool, as in goemaxima |
+//! | `GET /metrics` | Prometheus metrics, see [`crate::metrics`] |
+//! | `GET /healthz` | `200` while the process runs |
+//! | `GET /readyz` | `200` when every endpoint is ready, otherwise (or with no endpoints at all) `503` |
+//!
+//! No page offers a form for evaluating code. Unknown endpoints get `404`.
+//!
+//! # An evaluation request, step by step
+//!
+//! **1. Routing.** The router of [`router`] sends `POST /<name>` and
+//! `POST /<name>/` to the evaluation handler. Request bodies are limited to
+//! 16 MiB. The endpoint is looked up in the endpoint table of
+//! [`crate::app::App`]; an unknown name gets `404`. The table changes only on
+//! reload, so a request that found its endpoint keeps the information it read
+//! even if a reload happens while it runs.
+//!
+//! **2. Authentication.** If the endpoint's `endpoint.toml` lists users, the
+//! `Authorization` header must carry HTTP Basic credentials that match one of
+//! their argon2 or bcrypt hashes ([`crate::auth`]). Otherwise the answer is
+//! `401` with a `WWW-Authenticate: Basic` challenge. STACK uses curl with
+//! `CURLAUTH_ANY`, which first sends every request without credentials and
+//! needs that challenge to choose Basic, so with authentication each STACK
+//! request costs one extra `401` round trip (counted as `unauthorized`).
+//!
+//! **3. Reading the form.** The body is parsed as
+//! `application/x-www-form-urlencoded` whatever its `Content-Type`; fields in
+//! the query string count too, and the first occurrence of a field wins, the
+//! body before the query:
+//!
+//! * `input`, the Maxima code, is required: missing or blank gives `400`.
+//! * `timeout` is in milliseconds and may be fractional, because STACK
+//!   computes it from seconds. Missing or empty means the default
+//!   (`limits.default_request_timeout`, 3 s); a value that is not a
+//!   non-negative number gives `400`. It is capped at the endpoint's
+//!   `max_request_timeout`, or the global one (default 30 s).
+//! * `ploturlbase` is the URL under which STACK will serve the plots. Unless
+//!   it is the literal placeholder `!ploturl!`, the code is preceded by
+//!   `URL_BASE: "<value>"$`, which is how STACK's plot functions learn it.
+//! * `version` is ignored: the endpoint's path decides the STACK version.
+//!
+//! **4. Waiting for a worker.** The handler asks the pool for one of the
+//! endpoint's ready workers ([`mp_pool::Pool::acquire`]). Usually one is
+//! waiting and is handed over at once. Otherwise the request joins the
+//! endpoint's queue; the pool controller counts queued requests towards the
+//! number of workers the endpoint needs and starts more, within the memory
+//! budget and the limit on parallel startups. A request waits at most
+//! `limits.queue_wait_limit` (default 60 s), and gets `503` with
+//! `Retry-After` when that runs out. While the endpoint's image is still
+//! being built, at startup or after a reload changed it, requests wait in the
+//! same way. If the build failed, the answer is `500` at once, until a reload
+//! fixes it. The request's own timeout does not run while it waits.
+//!
+//! **5. Evaluating.** The worker is a Maxima process that was started from the
+//! endpoint's saved image, ran STACK's per-process setup and is now blocked
+//! reading its standard input ([`mp_pool::exec`]). It is sent the optional
+//! `URL_BASE` assignment, the input, and a command that prints a fresh random
+//! marker, and then its input is closed. Everything it prints up to the
+//! marker is the output. The evaluation ends when the marker appears or the
+//! process exits (for example after `quit()`). If the timeout runs out first,
+//! every process of the worker is killed and the output printed so far is
+//! kept. A worker that hit its cgroup's memory limit is reported as such. Plot
+//! files are whatever the worker left in its `output/` directory, where
+//! STACK's plot functions write them.
+//!
+//! **6. Cleaning up.** Whatever happened, the worker is used only once: its
+//! whole process tree is killed, its directory removed, its cgroup deleted and
+//! its user id returned to the free pool. This happens on a blocking thread,
+//! so the response does not wait for it.
+//!
+//! **7. Responding.**
+//!
+//! | Result | Status | Body |
+//! |---|---|---|
+//! | completed, no plot files | `200`, `text/plain;charset=UTF-8` | the output |
+//! | completed, with plot files | `200`, `application/zip` | an entry `OUTPUT` with the output, then each file as `/<path relative to output/>`, stored uncompressed |
+//! | timed out | `416` | the partial output |
+//! | memory limit hit | `500` | a short reason |
+//! | any other failure | `500` | a short reason; details only in the server log |
+//!
+//! STACK treats `416` as a timeout and shows the partial output to the
+//! teacher. `500` bodies are deliberately generic: build errors appear on the
+//! endpoint's status page, never in responses.
+//!
+//! **8. Accounting.** The outcome, the time spent waiting for a worker and the
+//! evaluation time go into [`crate::metrics`]. A successful request is logged
+//! at debug level, any other at info level, with its status, timeout and
+//! duration but never its input or output: those are student answers. With
+//! `[debug] dump_failed_requests`, timed-out and failed requests are written
+//! to private files for later inspection ([`crate::dumps`]).
+//!
+//! # The health check
+//!
+//! `GET /<name>/?health=1` (with or without the trailing slash) runs a real
+//! evaluation through the pool: it writes a file in the worker's directory and
+//! prints it back, which exercises the file system as well as Maxima. It
+//! needs authentication if the endpoint has it, and it is not counted as a
+//! request.
 
 use crate::app::{App, EndpointInfo};
 use crate::dumps::Dump;
@@ -43,6 +142,8 @@ fn health_input() -> String {
     )
 }
 
+/// The HTTP routes, served by `axum` on the listening socket. The body
+/// limit is taken from the request settings when the router is built.
 pub fn router<S: Spawner>(app: Arc<App<S>>) -> Router {
     let limit = app.request_settings().max_body;
     Router::new()
@@ -117,6 +218,10 @@ async fn authorize<S: Spawner>(
     Some(r)
 }
 
+/// `POST /<name>`: steps 1–3 and 8 of the module documentation. Finds the
+/// endpoint, checks authentication, reads the form into an
+/// [`ExecRequest`], hands it to [`run`], then counts, logs and (if enabled)
+/// dumps the outcome. Returns whatever response [`run`] produced.
 async fn evaluate<S: Spawner>(
     State(app): State<Arc<App<S>>>,
     Path(name): Path<String>,
@@ -194,7 +299,12 @@ async fn evaluate<S: Spawner>(
     response
 }
 
-/// Takes a worker and evaluates; the result is kept for debug dumps.
+/// Steps 4–7 of the module documentation: waits for a worker of the
+/// endpoint ([`mp_pool::Pool::acquire`]), lets it evaluate the request
+/// ([`mp_pool::pool::WorkerLease::execute`], which also destroys the
+/// worker), and turns its [`ExecResult`] into a response. The result is
+/// returned as well, for the debug dumps; it is `None` when no worker was
+/// obtained.
 async fn run<S: Spawner>(
     app: &App<S>,
     name: &str,
@@ -260,6 +370,9 @@ async fn run<S: Spawner>(
     (outcome, response, Some(result))
 }
 
+/// The response when no worker could be obtained: `404` for an endpoint
+/// removed meanwhile, `500` for one whose image failed to build, `503` with
+/// `Retry-After` when the queue wait limit ran out.
 fn acquire_error<S: Spawner>(app: &App<S>, e: AcquireError) -> (Outcome, Response) {
     match e {
         AcquireError::UnknownEndpoint => (Outcome::Error, not_found()),

@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Choosing the Maxima installation for an endpoint.
 //!
-//! The highest version that is both installed and supported by the endpoint's
-//! STACK wins; among equal versions the Lisp preference SBCL > CLISP > GCL
-//! decides, then the order in which binaries are configured. `endpoint.toml`
-//! can pin the version and/or the Lisp.
+//! The highest version that is both installed and supported by the
+//! endpoint's STACK wins. Among installations of the same version the Lisp
+//! decides: SBCL before CLISP before GCL (only SBCL images can use the fork
+//! spawner). After that, the order in which
+//! the binaries are configured decides. `endpoint.toml` can pin the version,
+//! the Lisp, or both. When nothing fits, the error lists what is installed
+//! and what the endpoint's STACK supports.
 
 use crate::MaximaVersion;
 use crate::probe::{BinaryProbe, Probe};

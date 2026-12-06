@@ -1,5 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! `maximapool status` and `maximapool reload`: clients of the admin socket.
+//! `maximapool status` and `maximapool reload`: the command-line clients of
+//! the admin socket (see [`crate::admin`]).
+//!
+//! `reload` prints the server's events as they arrive, one line each, or as
+//! raw JSON with `--json`, and exits with status 0 only if every affected
+//! endpoint ended up ready; `systemctl reload` relies on that. `status` prints
+//! the server's version, active isolation layers and memory budget, and a
+//! table of the endpoints with their pool sizes, request rates and Maxima
+//! versions. Both accept `--socket` for a server with a non-default socket.
 
 use crate::reload::Event;
 use std::io::{BufRead, BufReader, Write};

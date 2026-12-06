@@ -1,5 +1,27 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! The optional per-endpoint `endpoint.toml`.
+//!
+//! An endpoint needs no configuration of its own: by default it uses the
+//! highest Maxima version that is both installed and supported by its STACK,
+//! on the preferred Lisp, loads STACK's default Maxima libraries and has no
+//! authentication. `endpoint.toml` can change that:
+//!
+//! ```toml
+//! maxima_version = "5.47.0"      # pin a version
+//! lisp = "sbcl"                  # pin a Lisp
+//! maxima_libraries = ["stats", "distrib", "descriptive", "simplex"]
+//! gnuplot = "/usr/bin/gnuplot"
+//! floor = 4                      # ready workers kept even when idle
+//! max_request_timeout = "20s"
+//! spawner = "fork"               # or "exec"
+//!
+//! [auth.users]
+//! stack = "$argon2id$v=19$..."   # HTTP Basic, argon2 or bcrypt hashes
+//! ```
+//!
+//! Unknown keys are rejected. Authentication, the timeout cap and the floor
+//! apply at a reload without rebuilding anything; the other settings change
+//! what the image is built from.
 
 use crate::{ConfigError, Lisp};
 use serde::{Deserialize, Serialize};

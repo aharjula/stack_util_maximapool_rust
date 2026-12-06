@@ -1,10 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Which Maxima binaries to probe.
+//! Which Maxima binaries to use.
 //!
-//! If the global config lists binaries, exactly those are used and no default
-//! is looked for. If it lists none, a warning is emitted and `maxima` from the
-//! server's `PATH` is tried; not finding one is an error. Whether a found
-//! binary suits an endpoint is decided later, when it is probed (milestone 2).
+//! If `maximapool.toml` lists binaries (`[[maxima]] path = ...`), exactly
+//! those are used, and no default is looked for. If it lists none, a warning
+//! is logged and `maxima` from the server's `PATH` is tried; not finding one
+//! is an error. Whether a binary suits a given endpoint is only known once it
+//! has been asked which versions and Lisps it offers, which the `mp-maxima`
+//! crate does: a binary whose versions the endpoint's STACK does not support,
+//! or that offers only unsupported Lisps, fails that endpoint like a failed
+//! build.
 
 use crate::global::GlobalConfig;
 use std::ffi::OsStr;

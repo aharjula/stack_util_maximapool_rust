@@ -1,9 +1,24 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! `maximapool build`: probe binaries, select installations and build images.
+//! `maximapool build`, and the image building that startup and reload share.
 //!
-//! The CLI builds endpoints one after another; the server runs
-//! [`Builder::build_endpoint`] concurrently, up to
-//! `limits.max_concurrent_builds` at a time.
+//! Building an endpoint's image takes these steps:
+//!
+//! 1. Probe the configured Maxima binaries for the (version, Lisp) pairs they
+//!    offer ([`mp_maxima::probe`]); the results are cached by binary identity
+//!    in the state directory, so this is quick after the first time.
+//! 2. Read the Maxima versions the endpoint's STACK supports from its
+//!    `settings.php` and choose an installation
+//!    ([`mp_maxima::select`]).
+//! 3. Rewrite the endpoint's `maximalocal.mac` for server use
+//!    ([`mp_maxima::rewrite`]) and resolve the gnuplot command.
+//! 4. Build the saved image and smoke-test it, or find an image with the same
+//!    fingerprint already built ([`mp_maxima::image::ensure_image`]).
+//!
+//! Every Maxima process started for this runs under the sandbox, as workers
+//! do. The command-line builds endpoints one after another and prints a
+//! summary (or JSON); the server runs [`Builder::build_endpoint`]
+//! concurrently, up to `limits.max_concurrent_builds` at a time, and
+//! endpoints with queued requests first.
 
 use mp_config::binaries::find_in_path;
 use mp_config::{DiscoveredEndpoint, GlobalConfig, discover_endpoints, resolve_maxima_binaries};

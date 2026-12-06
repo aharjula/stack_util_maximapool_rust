@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Maxima version numbers such as `5.47.0`.
+//! Maxima version numbers such as `5.47.0`: two to four numeric parts,
+//! compared part by part as numbers, so that `5.10.0` sorts after `5.9.1`,
+//! and missing parts count as zero, so that `5.47` equals `5.47.0`.
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::cmp::Ordering;

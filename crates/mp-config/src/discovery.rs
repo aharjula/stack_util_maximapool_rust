@@ -2,7 +2,8 @@
 //! Scanning the endpoints directory.
 //!
 //! Each subdirectory with a valid name becomes an endpoint, served at
-//! `/<name>/`. Expected layout:
+//! `/<name>/`. Names may use letters, digits, `.`, `_` and `-`; `metrics`,
+//! `healthz`, `readyz` and `static` are reserved. Expected layout:
 //!
 //! ```text
 //! <name>/
@@ -12,9 +13,11 @@
 //!     stack/stack/maxima/stackmaxima.mac
 //! ```
 //!
-//! An endpoint with a valid name but broken contents is still reported, with
-//! its problems, so that the server can answer its requests with a 500 that
-//! explains them instead of a 404.
+//! `stack/` is the `qtype_stack` directory of the STACK version the endpoint
+//! serves, as a copy or a symbolic link. An endpoint with a valid name but
+//! broken contents is still reported, with its problems, so that the server
+//! can answer its requests with a `500` and show the problems on its status
+//! page instead of answering `404`.
 
 use crate::ConfigError;
 use crate::endpoint::EndpointConfig;

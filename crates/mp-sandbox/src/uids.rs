@@ -1,9 +1,26 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! The pool of worker uids.
+//! The pool of worker user ids.
+//!
+//! Every confined process runs as a user id of its own from a reserved range
+//! (by default 1900000000–1900000999, 1000 ids). A separate uid is what keeps
+//! workers from signalling, tracing or reading each other, and it makes
+//! cleanup simple: when a worker is done, a helper process that becomes the
+//! uid calls `kill(-1, SIGKILL)`, which reaches every process of that uid.
+//!
+//! Because cleanup kills everything a worker uid owns, the range must not
+//! belong to anyone else. The default lies in a part of the uid space that
+//! systemd's table of uid ranges leaves unused: above the subordinate uids
+//! that `useradd` hands out for rootless containers and above the
+//! `systemd-nspawn` range, below 2³¹. At startup [`range_conflicts`] and
+//! [`passwd_overlap`] warn if the range overlaps `/etc/passwd`,
+//! `/etc/subuid` or one of systemd's ranges.
 //!
 //! Uids are handed out in rotation: a released uid goes to the back of the
-//! queue, so the same uid does not reappear in logs too soon. A uid whose
-//! processes could not be confirmed gone is quarantined instead of reused.
+//! queue, so the same uid does not reappear in the logs soon after. A uid
+//! whose processes could not be confirmed gone is quarantined instead of
+//! reused, and checked again at most every 30 seconds; zombies do not count,
+//! since they run nothing. Uids that already have processes when the server
+//! starts begin in quarantine.
 
 use std::collections::{BTreeSet, VecDeque};
 use std::sync::Mutex;

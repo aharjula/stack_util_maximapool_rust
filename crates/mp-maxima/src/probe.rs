@@ -1,12 +1,18 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Asking Maxima binaries what they offer.
 //!
-//! `maxima --list-avail` gives the installed (version, Lisp) pairs. Each pair
-//! with a supported Lisp is then started once to confirm the version and to
-//! read the Lisp's own name and version; for CLISP also the path of the
-//! runtime (`lisp.run`) that an image must later be started with.
+//! A Maxima installation can contain several versions, each built for one or
+//! more Lisps. `maxima --list-avail` lists the installed (version, Lisp)
+//! pairs. Each pair with a supported Lisp (SBCL, CLISP or GCL) is then started
+//! once, with `--use-version` and `--lisp`, to run a short batch that prints
+//! Maxima's own version and the Lisp's name and version; for CLISP also the
+//! path of the runtime (`lisp.run`) that an image must later be started with.
 //!
-//! Results are cached per binary, keyed by its path, mtime and size.
+//! Results are cached in `<state_dir>/probe-cache.json`, keyed by the
+//! binary's path, modification time and size, so a replaced binary is probed
+//! again. Failed probes are not cached. Probes run with `MAXIMA_USERDIR`
+//! pointing at an empty directory, so a user's `maxima-init.mac` cannot
+//! interfere.
 
 use crate::MaximaVersion;
 use crate::process::{Confine, run_with_input, tail};

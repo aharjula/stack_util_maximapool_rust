@@ -1,15 +1,33 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! `maximapool serve`.
+//! `maximapool serve`: the long-running server.
 //!
-//! 1. Privileged, single-threaded setup: the sandbox (cgroups), the state and
-//!    worker directories, a sweep of worker directories left by an earlier
-//!    run, binding the port and the admin socket, and reading the TLS key.
-//! 2. Dropping every capability the active isolation layers do not need.
-//!    Capabilities are per thread, so this happens before the runtime
-//!    starts; its threads inherit the reduced sets.
-//! 3. The runtime: the port and the admin socket serve immediately; the
-//!    endpoints are registered as building (so requests queue at once) and
-//!    their images built or confirmed in the background (see [`crate::reload`]).
+//! Start-up has three phases, in this order on purpose:
+//!
+//! 1. **Privileged, single-threaded setup.** The sandbox is set up from
+//!    `[isolation]` (creating the cgroup layout, checking that every enabled
+//!    layer can be applied, failing otherwise). The state and worker
+//!    directories are created with the permissions workers need, and worker
+//!    directories left behind by an earlier run that crashed are removed. The
+//!    TCP port and the admin socket are bound and the TLS key is read, so
+//!    those may need root (a port below 1024, a key readable by root only).
+//! 2. **Dropping privileges.** The process keeps only the capabilities the
+//!    active isolation layers need ([`mp_sandbox::Sandbox::drop_capabilities`]):
+//!    the bounding set is reduced, the ambient and inheritable sets are
+//!    cleared, and the effective and permitted sets are reduced. Capabilities
+//!    belong to threads, so this has to happen before the async runtime starts
+//!    any; its threads inherit the reduced sets.
+//! 3. **Serving.** The runtime starts with the pool, the shared application
+//!    state and the HTTP router. The port and the admin socket answer at once.
+//!    Every discovered endpoint is registered as building, so that its
+//!    requests queue, and its image is built or found up to date in the
+//!    background ([`crate::reload::Server::startup`]). For systemd, `READY=1`
+//!    is sent at this point ([`crate::notify`]), not after the builds, which
+//!    can take minutes.
+//!
+//! On `SIGTERM` or `SIGINT` the server stops accepting connections. Requests
+//! already received, including those still queued for a worker, get up to 60
+//! seconds to finish. Then the pool shuts down, which kills its ready
+//! workers, and the admin socket file is removed.
 
 use crate::app::{App, RequestSettings, ServerInfo};
 use crate::dumps::Dumper;

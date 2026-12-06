@@ -1,10 +1,16 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Memory measurement.
+//! Memory measurement for the pool controller.
 //!
-//! Available memory is `min(cgroup memory.max − memory.current, MemAvailable)`,
-//! the cgroup being the one the server and its workers live in. A worker's
-//! footprint is its PSS (`/proc/<pid>/smaps_rollup`), which shares mapped
-//! image pages fairly instead of counting them once per process.
+//! * **Available memory** is the smaller of what the server's cgroup still
+//!   allows (`memory.max` − `memory.current`, on the nearest ancestor with a
+//!   limit) and the system's `MemAvailable`. The server's cgroup contains its
+//!   workers, so their memory is already counted in it.
+//! * **A worker's footprint** is its proportional set size, PSS
+//!   (`/proc/<pid>/smaps_rollup`), summed over its cgroup when it has one.
+//!   PSS divides each shared page among the processes that map it, so pages
+//!   of the image that many workers share are not counted once per worker,
+//!   and the sum over all workers (and a fork spawner's mother) counts every
+//!   page once.
 
 use std::path::{Path, PathBuf};
 
@@ -22,6 +28,7 @@ pub struct SystemMemory {
 }
 
 impl SystemMemory {
+    /// Measures the cgroup the server runs in and the whole system.
     pub fn new() -> Self {
         SystemMemory {
             cgroup: own_limiting_cgroup(),

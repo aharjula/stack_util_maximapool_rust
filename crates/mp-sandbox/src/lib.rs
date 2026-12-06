@@ -1,15 +1,88 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Isolation of Maxima processes.
+//! Isolation of the Maxima processes MaximaPool starts.
 //!
-//! [`Sandbox`] applies the layers enabled in `[isolation]` to a
-//! `tokio::process::Command` through [`Isolation::confine`], which returns a
-//! [`Confinement`]: a lease on a worker uid and cgroup that kills the
-//! process tree and gives everything back when dropped.
+//! Maxima evaluates whatever it is given, and STACK gives it expressions
+//! derived from student answers. Maxima can read and write files, run
+//! programs (`system()`) and load Lisp code, so the code a worker runs must be
+//! treated as untrusted. Every Maxima process the server starts (probes of
+//! the Maxima binaries, image builds, smoke tests and pool workers) runs in a
+//! sandbox built from independent layers, each of which can be turned off in
+//! `[isolation]`.
 //!
-//! Layers that are enabled but cannot be applied (missing privileges or
-//! kernel support) make [`Sandbox::new`] fail, naming the setting to turn off.
-//! The exception is cgroups: without a delegated cgroup the sandbox works
-//! without hard memory limits, with a warning.
+//! # Layers
+//!
+//! They are applied in the child between `fork` and `exec`, in this order:
+//!
+//! 1. **cgroup.** The process joins its own cgroup below the server's
+//!    delegated cgroup, with `memory.max`, `memory.swap.max = 0`,
+//!    `memory.oom.group` and `pids.max`. That gives a hard memory limit,
+//!    reliable detection of an out-of-memory kill, and a way to kill every
+//!    process of the worker at once (`cgroup.kill`). See [`cgroup`].
+//! 2. **Namespaces** (`unshare`): a mount namespace, an IPC namespace, a UTS
+//!    namespace with hostname `maxima`, an empty network namespace (only a
+//!    loopback interface, which is down, so no network at all) and a pid
+//!    namespace. For the pid namespace the child forks once more: the
+//!    intermediate process drops to the worker's user id, closes every
+//!    descriptor and passes on the exit status of its child, which is pid 1
+//!    of the new namespace, so any process the worker leaves behind dies with
+//!    it.
+//! 3. **Mounts.** `/` becomes recursively private and then read-only and
+//!    `nosuid` (`mount_setattr`, Linux 5.12 or newer). The worker's own
+//!    directories are bind mounts that stay writable. With a pid namespace a
+//!    fresh `/proc` is mounted, so the worker sees only its own processes.
+//! 4. **User and group ids.** The process runs as a worker uid of its own
+//!    (with the same gid and no supplementary groups), taken from a reserved
+//!    range ([`uids`]). Its directories are handed to that uid for the
+//!    lifetime of the lease and back afterwards. Cleanup kills every process
+//!    of the uid, so the range must belong to nothing else.
+//! 5. **Resource limits**: open files, file size, CPU time, no core dumps, and
+//!    the number of processes, which with separate uids counts only that
+//!    worker's. There is no address-space limit, because SBCL reserves a
+//!    large heap up front; memory is limited by the cgroup.
+//! 6. **`no_new_privs`, then seccomp** ([`seccomp`]): a deny-list of system
+//!    calls that a Maxima process has no use for and that would widen the
+//!    attack surface: debugging other processes, mounting, creating
+//!    namespaces, loading kernel modules or BPF programs, keyrings,
+//!    `io_uring` and others.
+//!
+//! A layer that is enabled but cannot be applied (missing privileges or
+//! kernel support) makes [`Sandbox::new`] fail with an error that names the
+//! setting to turn off, so the server never runs with less isolation than
+//! configured without saying so. The exception is cgroups: without a
+//! delegated cgroup the sandbox works without hard memory limits and logs a
+//! warning.
+//!
+//! # Using it
+//!
+//! [`Sandbox`] implements [`Isolation`]. [`Isolation::confine`] prepares a
+//! `tokio::process::Command` (the layers run in its `pre_exec` hook) and
+//! returns a [`Confinement`]: a lease on a worker uid, a cgroup and the
+//! writable directories. Dropping the lease kills whatever is left of the
+//! process tree, removes the cgroup, gives the directories back to the
+//! server's uid and releases the worker uid. [`Isolation::confine_fork`]
+//! prepares the same sandbox for a process that the SBCL fork spawner's
+//! mother forks: instead of a `pre_exec` hook it returns the plan as text
+//! that the mother's child executes ([`ForkPlan`]). Both paths are generated
+//! from one ordered list of operations, so they cannot drift apart.
+//!
+//! When a step fails, the child writes the step's code (and, from the fork
+//! path, the errno) to a report pipe before it exits, and
+//! [`Confinement::spawn_error`] or [`Confinement::failed_step`] turn that into
+//! a message such as "sandbox step failed: setting the hostname
+//! (sethostname): Operation not permitted".
+//!
+//! # Privileges
+//!
+//! The server needs `CAP_SETUID`, `CAP_SETGID`, `CAP_CHOWN`, `CAP_KILL`,
+//! `CAP_DAC_OVERRIDE` and `CAP_FOWNER` for separate uids, and `CAP_SYS_ADMIN`
+//! for namespaces and mounts; in practice it starts as root.
+//! [`Sandbox::drop_capabilities`] then keeps only those the active layers
+//! need. Worker uids must be able to reach the state directory, the worker
+//! directories and the endpoint directories, which [`untraversable_ancestors`]
+//! checks.
+//!
+//! [`conformance`] proves each active layer from inside a sandbox;
+//! `maximapool sandbox-check` runs it.
 
 pub mod caps;
 pub mod cgroup;

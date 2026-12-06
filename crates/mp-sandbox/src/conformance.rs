@@ -1,11 +1,27 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Checks that the active isolation layers really hold, by running small
-//! shell scripts inside the sandbox and inspecting what they can see and do.
+//! Proving that the active isolation layers hold, from inside a sandbox.
 //!
-//! Used by the test suite and by `maximapool sandbox-check`. How a script
-//! is started is a [`Launcher`]: [`ExecLauncher`] runs it as the exec
-//! spawner runs workers; the SBCL fork spawner has its own launcher, which
-//! must pass the same checks.
+//! Each check runs a small shell script confined exactly like a worker and
+//! inspects what it can see and do:
+//!
+//! * it runs as the worker uid and gid, with no supplementary groups, and its
+//!   directory is handed back to the server afterwards;
+//! * it cannot write outside its own directory, not even to a world-writable
+//!   one, while its directory, its working directory and `/dev/null` work;
+//! * it is pid 1 of its own pid namespace; its IPC, UTS and network
+//!   namespaces differ from the server's, its hostname is `maxima`, and its
+//!   network namespace has no interface but `lo`;
+//! * `/proc/self/status` shows `Seccomp: 2` and `NoNewPrivs: 1`;
+//! * the resource limits have the configured values, and the file-size limit
+//!   is enforced;
+//! * it is in its worker cgroup, and exceeding the memory limit is noticed as
+//!   an out-of-memory kill;
+//! * killing the confinement reaches processes it started in the background.
+//!
+//! How a script is started is a [`Launcher`]. [`ExecLauncher`] starts it the
+//! way the exec spawner starts workers; the pool crate's fork launcher starts
+//! it through an SBCL mother, and the same checks must pass. The test suite
+//! and `maximapool sandbox-check` both run this module.
 
 use crate::{Confinement, Isolation, Limits, Profile, Sandbox};
 use serde::Serialize;

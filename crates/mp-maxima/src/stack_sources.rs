@@ -1,5 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Facts read from the STACK source tree of an endpoint, without running PHP.
+//!
+//! * [`supported_maxima_versions`]: STACK's admin settings
+//!   (`stack/settings.php`) offer a select of Maxima versions,
+//!   `qtype_stack/maximaversion`, whose option list names every version that
+//!   STACK release supports. The list is read as PHP string literals; the
+//!   `default` option is ignored.
+//! * [`stack_library_version`]: `stackmaxima.mac` assigns
+//!   `stackmaximaversion:<date>`. The smoke test compares it with what the
+//!   built image reports, which proves the image loaded this endpoint's
+//!   library and not another.
 
 use crate::MaximaVersion;
 

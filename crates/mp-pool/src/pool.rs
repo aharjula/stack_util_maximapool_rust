@@ -1,24 +1,77 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! The pool controller (DESIGN §10).
+//! The pool controller: how many workers each endpoint keeps ready, and when
+//! to start them.
 //!
-//! Each endpoint has a queue of ready workers and a queue of waiting
-//! requests. A controller task wakes on every event and on a short tick and:
+//! There is no pool size to configure. The controller sizes each endpoint's
+//! pool from its request rate and its workers' startup time, and the pools
+//! together from the memory available.
 //!
-//! 1. samples available memory and the footprint of ready workers,
-//! 2. retires ready workers older than `ready_max_age`,
-//! 3. computes each endpoint's target `max(floor, ceil(λ·T_startup·1.5))`,
-//! 4. shares the pooled-memory budget (a share of what the pool could use):
-//!    floors first, round-robin by request rate, then the rest in proportion
-//!    to the rate; floors that do not fit are reported,
-//! 5. evicts ready workers under memory pressure, lowest rate first, never
-//!    below one per endpoint,
-//! 6. calibrates the global limit on parallel startups once, then adapts it
-//!    AIMD-style to observed startup times,
-//! 7. starts workers where endpoints are below their allowance, endpoints
-//!    with waiting requests first.
+//! # State
 //!
-//! Time comes from `tokio::time`, so the logic can be tested with a paused
-//! clock and a fake spawner.
+//! Each endpoint has a phase (building, ready with an image, or failed), a
+//! queue of ready workers, a queue of waiting requests, and statistics: the
+//! request rate over the last 30 seconds, an average of its workers' startup
+//! times and memory, and how many workers are starting or in use. A
+//! controller task wakes on every event (a request, a finished startup, a
+//! returned worker) and at least every 200 ms, and runs one tick.
+//!
+//! # One tick
+//!
+//! 1. **Memory.** About once a second it samples the memory available to the
+//!    server (the smaller of what its cgroup allows and the system's
+//!    `MemAvailable`), the actual footprint (PSS) of every ready worker, and
+//!    what each image holds apart from its workers (the fork spawner's
+//!    mother).
+//! 2. **Age.** Ready workers older than `ready_max_age` (default one hour)
+//!    are retired, so that no process waits indefinitely.
+//! 3. **Targets.** Each endpoint's target is
+//!    `max(floor, ceil(rate × startup time × 1.5), waiting requests)`: enough
+//!    workers to cover the requests that arrive while replacements start,
+//!    with headroom. The floor (default 10, at least 1) is what an idle
+//!    endpoint keeps.
+//! 4. **Budget.** Ready and starting workers, plus the images' own memory, may
+//!    use `pooled_memory_share` (default half) of the memory the pool could
+//!    use: what is available plus what its own workers hold. The rest is for
+//!    workers that are evaluating. Floors are allotted first, round-robin,
+//!    busiest endpoint first; the remaining room goes one worker at a time to
+//!    the endpoint with the highest `rate / (extra workers + 1)` below its
+//!    target. If not even the floors fit, that is reported, and every ready
+//!    endpoint is still allowed one worker.
+//! 5. **Pressure.** If the pooled memory exceeds the budget, ready workers are
+//!    evicted, from the endpoint with the lowest request rate first, never
+//!    below one per endpoint.
+//! 6. **Parallel startups.** How many workers may start at once is limited.
+//!    Once, on the first ready image, the limit is calibrated: batches of 2,
+//!    4, 6, ... workers are started (three times each), and the first batch
+//!    size whose median startup is at least 15 % (and 5 ms) slower than the
+//!    previous one ends the search. The result is saved in the state
+//!    directory and reused at the next start. Afterwards the limit adapts:
+//!    when startups stay more than 15 % slower than the endpoint's baseline
+//!    it is cut by about a quarter; when they stay near the baseline and the
+//!    limit was actually holding startups back, it grows by one.
+//! 7. **Starting.** Endpoints below their allowance get new workers,
+//!    endpoints with waiting requests first, then by the largest shortfall,
+//!    within the parallel limit and the remaining budget. A failed start backs
+//!    off exponentially (2 to 30 seconds) and is shown on the status page.
+//!
+//! # Requests
+//!
+//! [`Pool::acquire`] takes the oldest ready worker of the endpoint, or queues
+//! the request until the controller hands one over or the queue wait limit
+//! runs out. It fails at once for an endpoint whose build failed. The
+//! [`WorkerLease`] it returns counts the worker as in use until it is
+//! dropped.
+//!
+//! # Images and generations
+//!
+//! [`Pool::set_building`], [`Pool::set_ready`] and [`Pool::set_failed`] start
+//! a new generation for an endpoint: its ready workers are killed, and
+//! workers still starting from an older image are discarded when they become
+//! ready, so an old image never serves after a reload.
+//!
+//! Time comes from `tokio::time`, so the tests drive the controller with a
+//! paused clock and a fake spawner whose startups slow down when too many run
+//! at once.
 
 use crate::memory::MemoryProbe;
 use crate::spawner::{ExecRequest, ExecResult, Spawner, Worker};
@@ -49,24 +102,39 @@ const AIMD_GROWTH_AFTER: Duration = Duration::from_secs(60);
 const RECENT: Duration = Duration::from_secs(60);
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
 
+/// How the limit on parallel worker startups is found.
 #[derive(Debug, Clone)]
 pub enum Calibration {
     /// Measure at the first ready image, stepping N by 2 up to `max`.
-    Run { max: u32 },
+    Run {
+        /// The largest batch size to try.
+        max: u32,
+    },
     /// Start from this limit (e.g. saved from an earlier calibration).
     Fixed(u32),
 }
 
+/// The pool's settings; a reload can change them at run time
+/// ([`Pool::update_settings`]).
 #[derive(Debug, Clone)]
 pub struct PoolSettings {
+    /// Share of the memory the pool could use that ready and starting
+    /// workers (and images' own memory) may take; the rest is for workers
+    /// that are evaluating.
     pub pooled_memory_share: f64,
+    /// Ready workers an endpoint keeps when idle, unless its own floor is set.
     pub default_floor: u32,
+    /// Ready workers older than this are replaced.
     pub ready_max_age: Duration,
+    /// How long a request may wait for a worker before it gets `503`.
     pub queue_wait_limit: Duration,
+    /// The controller runs at least this often, besides on every event.
     pub tick: Duration,
+    /// How often memory is sampled.
     pub memory_sample_every: Duration,
     /// Footprint assumed for an endpoint's workers until one is measured.
     pub default_worker_memory: u64,
+    /// Calibrate the parallel startup limit, or use a fixed one.
     pub calibration: Calibration,
     /// Where the calibrated limit is saved for the next start.
     pub calibration_file: Option<PathBuf>,
@@ -104,12 +172,16 @@ struct SavedCalibration {
     parallel_limit: u32,
 }
 
+/// Why [`Pool::acquire`] gave no worker.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error, Serialize)]
 pub enum AcquireError {
+    /// The endpoint does not exist (or was removed while the request waited).
     #[error("no such endpoint")]
     UnknownEndpoint,
+    /// The endpoint's image failed to build; the message says why.
     #[error("the endpoint is not available: {0}")]
     Failed(String),
+    /// No worker became available within the queue wait limit.
     #[error("no Maxima process became available in time")]
     QueueTimeout,
 }
@@ -117,38 +189,63 @@ pub enum AcquireError {
 /// Snapshot for status pages and metrics.
 #[derive(Debug, Clone, Serialize)]
 pub struct PoolStatus {
+    /// How many workers may start at the same time.
     pub parallel_limit: u32,
+    /// Whether that limit is being calibrated now.
     pub calibrating: bool,
+    /// Workers starting now, over all endpoints.
     pub starting: u32,
+    /// Memory available to the server, as last sampled (bytes).
     pub available_memory: u64,
+    /// Memory held by ready and starting workers and by images (bytes).
     pub pooled_memory: u64,
+    /// The most that pooled memory may be (bytes).
     pub pooled_budget: u64,
+    /// Whether the endpoints' floors do not all fit into the budget.
     pub floors_unmet: bool,
+    /// Each endpoint's state.
     pub endpoints: Vec<EndpointStatus>,
 }
 
+/// One endpoint's part of [`PoolStatus`].
 #[derive(Debug, Clone, Serialize)]
 pub struct EndpointStatus {
+    /// The endpoint's name.
     pub name: String,
     /// "building", "ready" or "failed".
     pub state: &'static str,
+    /// Why the endpoint is failed, if it is.
     pub error: Option<String>,
+    /// Workers waiting for a request.
     pub ready: u32,
+    /// Workers starting.
     pub starting: u32,
+    /// Workers evaluating a request.
     pub in_use: u32,
+    /// Requests waiting for a worker.
     pub waiting: u32,
+    /// Ready workers kept even when idle.
     pub floor: u32,
+    /// Ready workers the request rate calls for (at least the floor).
     pub target: u32,
+    /// Ready workers the memory budget allows it.
     pub allowed: u32,
+    /// Requests per second over the last 30 seconds.
     pub requests_per_second: f64,
+    /// Average time for a worker to become ready.
     pub startup_seconds: Option<f64>,
+    /// The startup time slowdowns are measured against.
     pub startup_baseline_seconds: Option<f64>,
+    /// Average memory (PSS) of a ready worker, or the default estimate.
     pub worker_memory: Option<u64>,
     /// Memory the endpoint's image holds apart from its workers (the fork
     /// spawner's mother), as last measured.
     pub image_memory: u64,
+    /// Workers started since the endpoint was registered.
     pub spawned: u64,
+    /// Requests served.
     pub served: u64,
+    /// Why the last failed worker start failed.
     pub last_spawn_error: Option<String>,
 }
 
@@ -355,6 +452,7 @@ pub struct WorkerLease<S: Spawner> {
 }
 
 impl<S: Spawner> WorkerLease<S> {
+    /// Evaluates `req` with the leased worker, which is destroyed afterwards.
     pub async fn execute(mut self, req: ExecRequest) -> ExecResult {
         let worker = self.worker.take().expect("unused lease");
         worker.execute(req).await
@@ -394,6 +492,10 @@ impl<S: Spawner> Pool<S> {
         &self.shared.spawner
     }
 
+    /// A pool starting workers with `spawner` and sampling memory through
+    /// `memory`. Starts the controller task, so it must be called inside a
+    /// tokio runtime. Endpoints are added with [`Pool::set_building`] or
+    /// [`Pool::set_ready`].
     pub fn new(spawner: S, memory: Arc<dyn MemoryProbe>, settings: PoolSettings) -> Self {
         let (limit, calib) = match settings.calibration {
             Calibration::Fixed(l) => (l.max(1), Calib::Done),
@@ -512,6 +614,8 @@ impl<S: Spawner> Pool<S> {
         });
     }
 
+    /// Forgets an endpoint: its ready workers are killed, its waiting
+    /// requests fail, and workers still starting for it are discarded.
     pub fn remove(&self, name: &str) {
         let mut victims = Vec::new();
         {
@@ -570,6 +674,7 @@ impl<S: Spawner> Pool<S> {
         }
     }
 
+    /// A snapshot of the pool for the status pages and metrics.
     pub fn status(&self) -> PoolStatus {
         let st = self.shared.state.lock().expect("pool lock");
         let default_mem = self.shared.settings().default_worker_memory;

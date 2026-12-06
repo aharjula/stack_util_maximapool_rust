@@ -1,16 +1,58 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! The exec spawner: every worker is a fresh, confined process started from
-//! the endpoint's saved image (DESIGN §8).
+//! The spawner the server uses: every worker is a confined Maxima process
+//! started from the endpoint's saved image.
 //!
-//! * Spawn: a private `<tmp_dir>/<endpoint>-<n>/{work,output}`, a clean
-//!   environment, the image's command line, all under the sandbox.
-//! * Ready: the per-process setup (directory functions and
-//!   `STACK_SETUP(true)`) followed by printing a random startup nonce; the
-//!   worker is ready once the nonce appears.
-//! * Execute: optional `URL_BASE`, the input, printing a fresh completion
-//!   nonce, then stdin is closed. The output is everything before the nonce;
-//!   the run ends when the nonce appears or the process exits.
-//! * Afterwards the process tree is killed and the directory removed.
+//! # Starting a worker
+//!
+//! * **Directory.** Each worker gets a fresh
+//!   `<tmp_dir>/<endpoint>-<server pid>-<n>/` with `work/` (the
+//!   `maxima_tempdir` STACK writes temporary files to) and `output/` (where
+//!   STACK's plot functions put their files). The sandbox hands the directory
+//!   to the worker's user id for the lifetime of the worker; it is the only
+//!   place the worker can write.
+//! * **Process.** By default the image is executed with its manifest's
+//!   command line, a clean environment (`PATH`, `LANG` and the image's own
+//!   variables) and the directory as working directory, confined through
+//!   [`mp_sandbox::Isolation::confine`]. For an SBCL image whose endpoint
+//!   enables the fork spawner, the worker is instead forked from the
+//!   endpoint's mother process ([`crate::fork::Mother`]), and the forked child
+//!   applies the same sandbox itself
+//!   ([`mp_sandbox::Isolation::confine_fork`]). If the mother is down, the
+//!   spawner falls back to executing the image, so the endpoint keeps
+//!   serving.
+//! * **Readiness.** The worker is sent STACK's per-process setup: the
+//!   definitions of the functions that return its `work/` and `output/`
+//!   directories, followed by `STACK_SETUP(true)$`, and then a command that
+//!   prints a random startup marker. It is ready once the marker appears on
+//!   its output. A worker that exits before that, or does not get there
+//!   within 60 seconds, is a failed start; if the sandbox setup failed, the
+//!   error names the step that failed.
+//!
+//! # Executing a request
+//!
+//! The worker is sent `URL_BASE: "<url>"$` if the request carries a plot URL
+//! base, then the input, then a command that prints a fresh random completion
+//! marker, and its standard input is closed. Both markers are printed with
+//! `print(sconcat(a, b))` from two halves, so the marker itself never
+//! appears in the echo of the input, only in what Maxima prints. The output is
+//! everything printed before the completion marker. The evaluation ends when
+//! the marker appears or the process exits; whichever happens, the worker's
+//! processes are then killed. On a timeout they are killed at once and the
+//! output read so far, plus whatever is still in the pipe, is returned as the
+//! partial output. If the worker's cgroup reports an out-of-memory kill, the
+//! result is [`ExecStatus::MemoryLimit`]. Plot files are whatever is left in
+//! `output/`. Output and files are each capped at 64 MiB.
+//!
+//! # Destroying a worker
+//!
+//! Dropping an [`ExecWorker`] kills its process group and everything in its
+//! confinement, waits (at most two seconds) until its main process has exited
+//! and been reaped, then releases the confinement, which removes the cgroup,
+//! gives the directory back and frees the user id, and removes the directory.
+//! The reaping comes first on purpose: an unreaped child is a zombie that
+//! still carries the worker's user id, and the sandbox would consider that
+//! uid busy. After a request this runs on a blocking thread, so the response
+//! is not delayed by it.
 
 use crate::fork::{ChildStdio, ForkError, Mother, pidfd_open};
 use crate::spawner::{ExecRequest, ExecResult, ExecStatus, SpawnError, Spawner, Worker};
@@ -30,14 +72,20 @@ use tokio::process::{Child, Command};
 const MAX_OUTPUT_BYTES: usize = 64 << 20;
 const MAX_FILES_BYTES: u64 = 64 << 20;
 
+/// The spawner the server uses (see the module documentation): executes
+/// the endpoint's image for each worker, or forks it from the image's mother.
 pub struct ExecSpawner {
+    /// Where worker directories are created; should be a tmpfs.
     pub tmp_dir: PathBuf,
+    /// The sandbox every worker is confined by.
     pub isolation: Arc<dyn Isolation>,
+    /// How long a worker may take to become ready before it counts as failed.
     pub startup_timeout: Duration,
     counter: AtomicU64,
 }
 
 impl ExecSpawner {
+    /// A spawner creating worker directories below `tmp_dir`.
     pub fn new(tmp_dir: PathBuf, isolation: Arc<dyn Isolation>, startup_timeout: Duration) -> Self {
         ExecSpawner {
             tmp_dir,
@@ -48,8 +96,8 @@ impl ExecSpawner {
     }
 
     /// The image workers of `endpoint` start from. With `fork`, and if the
-    /// image runs on SBCL, workers are forked from a mother process (DESIGN
-    /// §12); otherwise each is a fresh exec of the image.
+    /// image runs on SBCL, workers are forked from a mother process (see
+    /// [`crate::fork`]); otherwise each is a fresh execution of the image.
     pub fn image(&self, endpoint: &str, manifest: Manifest, fork: bool) -> WorkerImage {
         let fork = fork
             && {
@@ -225,6 +273,7 @@ impl ExecSpawner {
 
 /// What workers of one endpoint start from.
 pub struct WorkerImage {
+    /// The built image: how to run it, and its versions.
     pub manifest: Manifest,
     /// Set when the fork spawner is used; dropped (and so stopped) with the
     /// image.
@@ -261,6 +310,8 @@ enum Process {
     Forked { pid: u32, pidfd: Option<OwnedFd> },
 }
 
+/// A ready Maxima process, exec'd or forked, with its directory and its
+/// confinement. Dropping it destroys it (see the module documentation).
 pub struct ExecWorker {
     process: Process,
     stdin: Option<Box<dyn AsyncWrite + Send + Unpin>>,

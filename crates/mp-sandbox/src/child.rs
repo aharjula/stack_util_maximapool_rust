@@ -1,23 +1,41 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! What runs in the child between `fork` and `exec`.
+//! The sandbox as an ordered list of system calls, and running that list in
+//! the child between `fork` and `exec`.
 //!
-//! Everything is prepared in the parent; here only system calls are made on
-//! that data (no allocation, no locks), as required after forking a
-//! multi-threaded process. The plan becomes a list of operations
-//! ([`ChildPlan::ops`]), which the exec path runs here and the fork path hands
-//! to the SBCL mother.
+//! [`ChildPlan`] holds everything prepared in the parent: the cgroup's
+//! `cgroup.procs` descriptor, the namespaces to create, the mounts, the
+//! hostname, the working directory, the ids, the resource limits, and the
+//! compiled seccomp filter. [`ChildPlan::ops`] turns it into a list of
+//! operations in the order the layers must be applied:
 //!
-//! `pre_exec` can only hand an errno back to the parent. So that a failure
-//! says which step failed, the child first writes that step's code to the
-//! plan's report pipe; [`read_failed_step`] reads it on the parent's side.
+//! join the cgroup, unshare the namespaces, fork for the pid namespace, make
+//! mounts private, bind the writable directories, make `/` read-only and the
+//! writable directories writable again, mount `/proc`, enter the working
+//! directory, set the hostname, drop supplementary groups, gid and uid, set
+//! the resource limits, set `no_new_privs`, install the seccomp filter.
+//!
+//! The list has two executors. The exec path runs it here, in the
+//! `pre_exec` hook of the command. That code runs in the child of a
+//! multi-threaded process, where only async-signal-safe operations are
+//! allowed, so it only makes system calls on data prepared beforehand: no
+//! allocation, no locks. The fork path renders the same list as an
+//! s-expression, which the SBCL mother's forked child executes with its own
+//! system-call bindings. One list keeps the order and the content of the
+//! sandbox in one place, and the Lisp side makes no decisions of its own.
+//!
+//! Each operation carries a [`Step`] code. `pre_exec` can only hand an errno
+//! back to the parent, so before a failing step returns, the child writes the
+//! step's code to the plan's report pipe (close-on-exec, so it disappears
+//! when the exec succeeds). The forked child writes the code and the errno.
+//! The parent reads it to say which step failed.
 
 use libc::{c_int, c_ulong, rlim_t, sock_filter, sock_fprog};
 use std::ffi::CString;
 use std::io;
 use std::os::fd::{AsRawFd, OwnedFd};
 
-/// The steps of [`ChildPlan::apply`] that can fail, as written to the report
-/// pipe.
+/// The steps of [`Ops::apply`] (and of the fork spawner's child) that can
+/// fail, as written to the report pipe.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub(crate) enum Step {
