@@ -238,8 +238,17 @@ impl GlobalConfig {
             path: path.to_path_buf(),
             source,
         })?;
-        let base = path.parent().unwrap_or(Path::new("."));
-        Self::from_toml_str(&text, base).map_err(|e| e.with_path(path))
+        // Relative paths are resolved against the file's directory, made
+        // absolute: builds and workers run with other working directories.
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let base = std::path::absolute(parent).map_err(|source| ConfigError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        Self::from_toml_str(&text, &base).map_err(|e| e.with_path(path))
     }
 
     /// Parses a config from text. Relative paths are resolved against `base_dir`.
@@ -436,5 +445,23 @@ mod tests {
         std::fs::write(&p, "[pool]\ndefault_floor = 0").unwrap();
         let msg = GlobalConfig::load(&p).unwrap_err().to_string();
         assert!(msg.contains("maximapool.toml"), "{msg}");
+    }
+}
+
+#[cfg(test)]
+mod load_tests {
+    use super::*;
+
+    #[test]
+    fn relative_paths_become_absolute_even_for_a_bare_file_name() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("mp.toml"), "state_dir = \"state\"\n").unwrap();
+        let old = std::env::current_dir().unwrap();
+        std::env::set_current_dir(dir.path()).unwrap();
+        let cfg = GlobalConfig::load(Path::new("mp.toml"));
+        std::env::set_current_dir(old).unwrap();
+        let cfg = cfg.unwrap();
+        assert!(cfg.state_dir.is_absolute(), "{}", cfg.state_dir.display());
+        assert!(cfg.state_dir.ends_with("state"));
     }
 }
