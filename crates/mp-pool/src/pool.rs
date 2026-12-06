@@ -304,9 +304,17 @@ struct State<S: Spawner> {
 struct Shared<S: Spawner> {
     spawner: S,
     memory: Arc<dyn MemoryProbe>,
-    settings: PoolSettings,
+    /// Changeable at run time (reload); the calibration fields only matter
+    /// at start.
+    settings: Mutex<PoolSettings>,
     state: Mutex<State<S>>,
     wake: Notify,
+}
+
+impl<S: Spawner> Shared<S> {
+    fn settings(&self) -> PoolSettings {
+        self.settings.lock().expect("settings lock").clone()
+    }
 }
 
 /// The pool. Cheap to clone; the controller task stops on [`Pool::shutdown`].
@@ -372,7 +380,7 @@ impl<S: Spawner> Pool<S> {
         let shared = Arc::new(Shared {
             spawner,
             memory,
-            settings,
+            settings: Mutex::new(settings),
             state: Mutex::new(State {
                 eps: BTreeMap::new(),
                 limit,
@@ -396,7 +404,7 @@ impl<S: Spawner> Pool<S> {
             loop {
                 tokio::select! {
                     _ = s.wake.notified() => {}
-                    _ = tokio::time::sleep(s.settings.tick) => {}
+                    _ = tokio::time::sleep(s.settings().tick) => {}
                 }
                 if !tick(&s) {
                     break;
@@ -407,7 +415,7 @@ impl<S: Spawner> Pool<S> {
     }
 
     fn floor_or_default(&self, floor: Option<u32>) -> u32 {
-        floor.unwrap_or(self.shared.settings.default_floor).max(1)
+        floor.unwrap_or(self.shared.settings().default_floor).max(1)
     }
 
     fn with_endpoint(
@@ -428,6 +436,29 @@ impl<S: Spawner> Pool<S> {
             f(ep, &mut victims);
         }
         drop_workers(victims);
+        self.shared.wake.notify_one();
+    }
+
+    /// Changes settings at run time (a reload). Floors of endpoints that use
+    /// the default are updated with [`Pool::set_floor`].
+    pub fn update_settings(&self, f: impl FnOnce(&mut PoolSettings)) {
+        f(&mut self.shared.settings.lock().expect("settings lock"));
+        self.shared.wake.notify_one();
+    }
+
+    /// Changes an endpoint's floor without touching its workers.
+    pub fn set_floor(&self, name: &str, floor: Option<u32>) {
+        let floor = self.floor_or_default(floor);
+        if let Some(ep) = self
+            .shared
+            .state
+            .lock()
+            .expect("pool lock")
+            .eps
+            .get_mut(name)
+        {
+            ep.floor = floor;
+        }
         self.shared.wake.notify_one();
     }
 
@@ -500,7 +531,8 @@ impl<S: Spawner> Pool<S> {
             rx
         };
         self.shared.wake.notify_one();
-        match tokio::time::timeout(self.shared.settings.queue_wait_limit, &mut rx).await {
+        let queue_wait_limit = self.shared.settings().queue_wait_limit;
+        match tokio::time::timeout(queue_wait_limit, &mut rx).await {
             Ok(Ok(Ok(w))) => Ok(lease(w)),
             Ok(Ok(Err(e))) => Err(e),
             Ok(Err(_)) => Err(AcquireError::UnknownEndpoint),
@@ -518,7 +550,7 @@ impl<S: Spawner> Pool<S> {
 
     pub fn status(&self) -> PoolStatus {
         let st = self.shared.state.lock().expect("pool lock");
-        let default_mem = self.shared.settings.default_worker_memory;
+        let default_mem = self.shared.settings().default_worker_memory;
         PoolStatus {
             parallel_limit: st.limit,
             calibrating: matches!(st.calib, Calib::Running { .. }),
@@ -589,7 +621,8 @@ fn median(v: &mut [f64]) -> f64 {
 /// One controller pass. Returns false once shut down.
 fn tick<S: Spawner>(shared: &Arc<Shared<S>>) -> bool {
     let now = Instant::now();
-    let set = &shared.settings;
+    let settings = shared.settings();
+    let set = &settings;
     let mut victims = Vec::new();
     let mut launches: Vec<(String, Arc<S::Image>, u64, bool)> = Vec::new();
     {
