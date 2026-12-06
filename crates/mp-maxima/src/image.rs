@@ -170,15 +170,22 @@ async fn ensure_image_inner(req: &BuildRequest<'_>, warnings: &mut Vec<String>) 
     )
     .map_err(|e| BuildError::new(e.to_string()))?;
     warnings.extend(rewritten.warnings.iter().cloned());
+    if rewritten.optimised_style {
+        warnings.push(
+            "maximalocal.mac comes from an optimised STACK install (it calls STACK_SETUP(true) instead of loading \
+             stackmaxima.mac); it was adapted, but prefer the file from a non-optimised install"
+                .into(),
+        );
+    }
     let libraries = match &src.config.maxima_libraries {
         Some(libs) => libs.clone(),
         None => {
-            if rewritten.optimised_style {
-                warnings.push(
-                    "maximalocal.mac comes from an optimised STACK install and does not say which Maxima libraries to load; \
-                     none are loaded. If STACK is configured with libraries, list them in endpoint.toml as maxima_libraries."
-                        .into(),
-                );
+            if rewritten.default_libraries {
+                warnings.push(format!(
+                    "maximalocal.mac loads no libraries, so STACK's defaults are used ({}); \
+                     set maxima_libraries in endpoint.toml to choose others",
+                    rewritten.libraries.join(", ")
+                ));
             }
             rewritten.libraries.clone()
         }
@@ -363,7 +370,7 @@ async fn smoke_test(
         std::fs::create_dir_all(d).map_err(io_err("cannot create", d))?;
     }
     let script = format!(
-        "{}print(sconcat(\"MPSMOKE|VERSION|\", MAXIMA_VERSION_STR))$\n\
+        "{}linel:100000$\nprint(sconcat(\"MPSMOKE|VERSION|\", MAXIMA_VERSION_STR))$\n\
          print(sconcat(\"MPSMOKE|STACK|\", stackmaximaversion))$\n\
          MPSMOKE_PLOT:plot(x^2, [x,-1,1])$\n\
          print(sconcat(\"MPSMOKE|DONE|\", \"ok\"))$\n\

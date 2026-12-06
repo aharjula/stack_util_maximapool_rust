@@ -94,8 +94,6 @@ pub async fn build(cfg: &GlobalConfig, only: &[String], force: bool) -> BuildSum
     s.errors.extend(bins.errors);
     let binary_paths = bins.binaries.map(|b| b.paths().to_vec()).unwrap_or_default();
 
-    let gnuplot = resolve_gnuplot(&cfg.gnuplot, &mut s.warnings);
-
     if let Err(e) = std::fs::create_dir_all(&cfg.state_dir) {
         s.errors.push(format!("cannot create state_dir {}: {e}", cfg.state_dir.display()));
         return s;
@@ -129,6 +127,8 @@ pub async fn build(cfg: &GlobalConfig, only: &[String], force: bool) -> BuildSum
                 continue;
             }
         };
+        let gnuplot_cmd = src.config.gnuplot.as_deref().unwrap_or(&cfg.gnuplot);
+        let gnuplot = resolve_gnuplot(gnuplot_cmd, &mut warnings);
         let req = BuildRequest {
             source: src,
             install,

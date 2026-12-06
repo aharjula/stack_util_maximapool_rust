@@ -19,7 +19,9 @@
 //!   Functions rather than variables, because `stack_reset` in
 //!   `stackmaxima.mac` runs `kill(allbut [functions])`.
 //! * `load("stackmaxima.mac")`: removed; the build phase adds it.
-//! * `load("<library>")`: removed and collected as a library to load.
+//! * `load("<library>")`: removed and collected as a library to load. A file
+//!   without any `load(...)` (as written by an optimised STACK install) gets
+//!   STACK's default libraries, [`DEFAULT_LIBRARIES`].
 //! * `STACK_SETUP(true)` and the "STACK-Maxima started" print: removed.
 //! * Anything else: kept, with a warning.
 //!
@@ -33,6 +35,9 @@ use std::path::Path;
 
 /// Bump whenever the produced text changes; part of the image fingerprint.
 pub const REWRITE_VERSION: u32 = 1;
+
+/// STACK's default `maximalibraries` setting (see `db/install.php`).
+pub const DEFAULT_LIBRARIES: [&str; 4] = ["stats", "distrib", "descriptive", "simplex"];
 
 pub const WORK_DIR_FN: &str = "MAXIMAPOOL_WORK_DIR";
 pub const OUTPUT_DIR_FN: &str = "MAXIMAPOOL_OUTPUT_DIR";
@@ -48,8 +53,11 @@ pub struct RewriteParams<'a> {
 pub struct Rewritten {
     /// The rewritten file, without any loading of STACK or libraries.
     pub core: String,
-    /// Libraries the original file loaded, in order (e.g. `stats`).
+    /// Libraries to load, in order (e.g. `stats`): those the file loaded, or
+    /// [`DEFAULT_LIBRARIES`] if it had no `load(...)` statements at all.
     pub libraries: Vec<String>,
+    /// True if [`DEFAULT_LIBRARIES`] were substituted.
+    pub default_libraries: bool,
     /// True if the file came from an optimised-platform STACK install, which
     /// does not list its libraries.
     pub optimised_style: bool,
@@ -93,6 +101,7 @@ pub fn rewrite_maximalocal(source: &str, p: &RewriteParams) -> Result<Rewritten,
     let mut libraries = Vec::new();
     let mut found_setup = false;
     let mut optimised_style = false;
+    let mut saw_load = false;
 
     for stmt in &statements {
         let MPNodeType::Statement(expr, _) = &stmt.value else {
@@ -119,6 +128,7 @@ pub fn rewrite_maximalocal(source: &str, p: &RewriteParams) -> Result<Rewritten,
                         value: MPNodeType::String(lib),
                         ..
                     }] => {
+                        saw_load = true;
                         if lib != "stackmaxima.mac" && lib != "stackmaxima" {
                             libraries.push(lib.clone());
                         }
@@ -174,9 +184,14 @@ pub fn rewrite_maximalocal(source: &str, p: &RewriteParams) -> Result<Rewritten,
         core.push('\n');
     }
 
+    let default_libraries = !saw_load;
+    if default_libraries {
+        libraries = DEFAULT_LIBRARIES.iter().map(|l| l.to_string()).collect();
+    }
     Ok(Rewritten {
         core,
         libraries,
+        default_libraries,
         optimised_style,
         warnings,
     })
@@ -360,7 +375,7 @@ mod tests {
         let v: MaximaVersion = "5.49.0".parse().unwrap();
         let r = rewrite_maximalocal(SERVER, &params(&v)).unwrap();
         assert_eq!(r.libraries, ["stats", "distrib"]);
-        assert!(!r.optimised_style);
+        assert!(!r.optimised_style && !r.default_libraries);
         assert!(r.warnings.is_empty(), "{:?}", r.warnings);
         let c = &r.core;
         reparses(c);
@@ -383,7 +398,8 @@ mod tests {
         let v: MaximaVersion = "5.47.0".parse().unwrap();
         let r = rewrite_maximalocal(OPTIMISED, &params(&v)).unwrap();
         assert!(r.optimised_style);
-        assert!(r.libraries.is_empty());
+        assert!(r.default_libraries);
+        assert_eq!(r.libraries, DEFAULT_LIBRARIES);
         assert!(r.warnings.is_empty(), "{:?}", r.warnings);
         reparses(&r.core);
         assert!(!r.core.contains("STACK_SETUP(true)"));
@@ -401,6 +417,14 @@ mod tests {
         assert_eq!(setup(&a), setup(&b));
         let head = |s: &str| s[..s.find("STACK_SETUP(ex)").unwrap()].to_string();
         assert_eq!(head(&a), head(&b));
+    }
+
+    #[test]
+    fn only_stackmaxima_loaded_means_no_libraries() {
+        let v: MaximaVersion = "5.47.0".parse().unwrap();
+        let src = SERVER.replace("load(\"stats\")$\n", "").replace("load(\"distrib\")$\n", "");
+        let r = rewrite_maximalocal(&src, &params(&v)).unwrap();
+        assert!(r.libraries.is_empty() && !r.default_libraries);
     }
 
     #[test]

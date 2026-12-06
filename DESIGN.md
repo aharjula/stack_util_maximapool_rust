@@ -25,7 +25,7 @@ Decision references (Qn) point to the design interview that produced this docume
     maximalocal.mac                  copied from STACK healthcheck page (alias: stackmaxima.mac, warns)
     stack/stack/maxima/...           STACK source of the supported version
     stack/settings.php               source of supported Maxima versions
-    endpoint.toml                    optional: version/lisp pin, libraries, auth, overrides
+    endpoint.toml                    optional: version/lisp pin, libraries, gnuplot, auth, overrides
 /var/lib/maximapool/<name>/          state: images, manifests, rewritten .mac, calibration, debug dumps
 /run/maximapool/  (tmpfs)            worker temp dirs, admin socket
 ```
@@ -137,7 +137,8 @@ Rewritten:
   - `MAXIMA_PLATFORM` is forced to `"server"`.
   - `MAXIMA_VERSION_NUM_EXPECTED` / `MAXIMA_VERSION_EXPECTED` are set to the
     version actually selected.
-  - `GNUPLOT_CMD` is set to the global `gnuplot` setting.
+  - `GNUPLOT_CMD` is set to the endpoint's `gnuplot` from `endpoint.toml` if
+    given, else the global `gnuplot`. A bare name is looked up in `PATH`.
   - `URL_BASE` is forced to `"!ploturl!"`.
   - `maxima_tempdir` / `IMAGE_DIR` become calls `MAXIMAPOOL_WORK_DIR()` /
     `MAXIMAPOOL_OUTPUT_DIR()`. These are **functions**, not variables, because
@@ -146,10 +147,15 @@ Rewritten:
   - Everything else, notably the units block, is kept byte for byte.
 - Trailing `load("stackmaxima.mac")`, `STACK_SETUP(true)` and the
   "STACK-Maxima started" print are removed. The build phase adds its own loads.
-- Library loads (`load("stats")` etc.) are removed and collected. Files from an
-  optimised STACK install contain no library loads. For those, a warning says
-  that none are loaded unless `maxima_libraries` is set in `endpoint.toml`,
-  which always overrides the collected list.
+- Library loads (`load("stats")` etc.) are removed and collected.
+  `maxima_libraries` in `endpoint.toml` always overrides the collected list.
+  Otherwise, a file with no `load(...)` statements at all gets STACK's default
+  set (`stats, distrib, descriptive, simplex`), with a warning. A file that
+  loads only `stackmaxima.mac` gets no libraries. Optimised-install files
+  should not be supplied, but they are accepted with a warning: their
+  `STACK_SETUP(true)` is removed, and the build phase always loads
+  `stackmaxima.mac` (found via the `stack/stack/maxima` search path) plus the
+  libraries.
 - Any other statement is kept, with a warning.
 
 ## 7. Image building (Q15, Q31, Q32)

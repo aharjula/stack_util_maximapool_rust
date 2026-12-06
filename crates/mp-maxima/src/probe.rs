@@ -113,7 +113,7 @@ pub fn parse_list_avail(text: &str) -> Vec<(String, String)> {
         .collect()
 }
 
-const PROBE_SCRIPT: &str = r#"print(sconcat("MPPROBE|", ?\*autoconf\-version\*, "|", ?lisp\-implementation\-type(), "|", ?lisp\-implementation\-version()))$"#;
+const PROBE_SCRIPT: &str = r#"linel:100000$ print(sconcat("MPPROBE|", ?\*autoconf\-version\*, "|", ?lisp\-implementation\-type(), "|", ?lisp\-implementation\-version()))$"#;
 const CLISP_RUNTIME_SCRIPT: &str =
     r#":lisp (format t "~%MPPROBE-RUNTIME|~a~%" (aref (ext:argv) 0))"#;
 

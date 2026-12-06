@@ -20,6 +20,9 @@ pub struct EndpointConfig {
     /// `load(...)` lines of `maximalocal.mac` are used; files from an
     /// optimised STACK install do not have them, so set this for those.
     pub maxima_libraries: Option<Vec<String>>,
+    /// gnuplot for this endpoint, overriding the global `gnuplot`; a bare
+    /// name is looked up in `PATH`.
+    pub gnuplot: Option<String>,
     /// Minimum ready processes for this endpoint; overrides `pool.default_floor`.
     pub floor: Option<u32>,
     /// Overrides `limits.max_request_timeout` for this endpoint.
@@ -65,6 +68,9 @@ impl EndpointConfig {
             if lib.is_empty() || !lib.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
                 return Err(format!("maxima_libraries: '{lib}' is not a library name"));
             }
+        }
+        if self.gnuplot.as_ref().is_some_and(|g| g.trim().is_empty()) {
+            return Err("gnuplot must not be empty".into());
         }
         if self.floor == Some(0) {
             return Err("floor must be at least 1".into());
@@ -129,6 +135,7 @@ mod tests {
             lisp = "sbcl"
             floor = 3
             maxima_libraries = ["stats", "distrib"]
+            gnuplot = "/opt/gnuplot-6/bin/gnuplot"
             max_request_timeout = "10s"
             [auth.users]
             stack = "$argon2id$v=19$m=19456,t=2,p=1$c2FsdA$aGFzaA"
@@ -138,6 +145,7 @@ mod tests {
         assert_eq!(cfg.maxima_version.as_deref(), Some("5.47.0"));
         assert_eq!(cfg.lisp, Some(Lisp::Sbcl));
         assert_eq!(cfg.floor, Some(3));
+        assert_eq!(cfg.gnuplot.as_deref(), Some("/opt/gnuplot-6/bin/gnuplot"));
         assert_eq!(cfg.max_request_timeout, Some(Duration::from_secs(10)));
         assert_eq!(cfg.auth.unwrap().users.len(), 1);
     }
@@ -148,6 +156,7 @@ mod tests {
             "maxima_version = \"latest\"",
             "lisp = \"ecl\"",
             "floor = 0",
+            "gnuplot = \" \"",
             "maxima_libraries = [\"../x\"]",
             "[auth.users]\nstack = \"secret\"",
             "[auth]\nusers = {}",
