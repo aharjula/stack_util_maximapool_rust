@@ -133,6 +133,8 @@ impl Default for PoolConfig {
 #[serde(default, deny_unknown_fields)]
 pub struct IsolationConfig {
     /// Range of uids handed out to live workers, one uid per worker.
+    /// Default 61000-61999. Uids are handed out in rotation, so a large range
+    /// keeps a given uid from reappearing in the logs too soon.
     pub uid_range: UidRange,
     pub separate_uids: bool,
     pub mount_namespace: bool,
@@ -175,7 +177,7 @@ impl Default for UidRange {
     fn default() -> Self {
         UidRange {
             first: 61000,
-            count: 256,
+            count: 1000,
         }
     }
 }

@@ -173,15 +173,18 @@ Rewritten:
 - Timeout: kill the whole process tree (cgroup kill / uid sweep), respond 416
   with the partial output.
 - Cleanup: the temp dir is removed immediately after the response or kill, and
-  the uid is returned to the free list. A startup sweep removes stale dirs.
+  the uid goes to the back of the free queue. A startup sweep removes stale dirs.
 
 ## 9. Isolation (Q4, Q20, Q21)
 
 All layers are on by default and each can be toggled (e.g. for unprivileged
 Docker). The status page and log report which layers are actually active.
 
-- A dedicated uid per live worker from a configured range. Cleanup kills
-  everything owned by that uid.
+- A dedicated uid per live worker from a configured range (default
+  61000-61999). Cleanup kills everything owned by that uid. Uids are handed out
+  in rotation (a FIFO free queue, not lowest-free-first), so the same uid does
+  not reappear in logs too soon. A uid whose cleanup failed is quarantined
+  rather than reused.
 - Namespaces:
   - mount: read-only system view plus a writable private temp dir.
   - pid, ipc and uts.

@@ -32,7 +32,7 @@ pooled_memory_share = 0.5
 default_floor = 10
 
 [isolation]
-uid_range = { first = 61000, count = 256 }
+uid_range = { first = 61000, count = 1000 }   # uids 61000-61999
 separate_uids = true
 mount_namespace = true
 pid_namespace = true
