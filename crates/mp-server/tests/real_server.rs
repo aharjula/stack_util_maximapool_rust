@@ -6,6 +6,8 @@
 //! `cargo test -p mp-server --test real_server -- --ignored --nocapture`.
 //! `MP_TEST_MAXIMA` selects the binary (default: `maxima` from PATH) and
 //! `MP_TEST_STACK` the STACK source tree (default: ../moodle-qtype_stack).
+//! `MP_TEST_LISP` pins the endpoint's Lisp and `MP_TEST_SPAWNER` sets its
+//! spawner ("exec" by default, or "fork").
 //! Isolation is switched off, so it runs as any user.
 
 use std::io::{Read, Write};
@@ -132,6 +134,14 @@ fn start() -> Running {
         ep.join("maximalocal.mac"),
     )
     .unwrap();
+    let mut endpoint_toml = String::new();
+    if let Ok(lisp) = std::env::var("MP_TEST_LISP") {
+        endpoint_toml.push_str(&format!("lisp = \"{lisp}\"\n"));
+    }
+    if let Ok(spawner) = std::env::var("MP_TEST_SPAWNER") {
+        endpoint_toml.push_str(&format!("spawner = \"{spawner}\"\n"));
+    }
+    std::fs::write(ep.join("endpoint.toml"), endpoint_toml).unwrap();
     // A free port.
     let addr = TcpListener::bind("127.0.0.1:0")
         .unwrap()
@@ -344,4 +354,118 @@ fn reloads() {
     let v: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
     assert_eq!(v["endpoints"][0]["name"], "stack");
     assert_eq!(v["endpoints"][0]["state"], "ready");
+}
+
+/// A table of `rows` rows of `cols` integers, as Maxima and as numbers.
+fn table(rows: usize, cols: usize, seed: u64) -> (String, Vec<Vec<u64>>) {
+    let mut x = seed;
+    let data: Vec<Vec<u64>> = (0..rows)
+        .map(|_| {
+            (0..cols)
+                .map(|_| {
+                    x = x
+                        .wrapping_mul(6364136223846793005)
+                        .wrapping_add(1442695040888963407);
+                    (x >> 33) % 100_000
+                })
+                .collect()
+        })
+        .collect();
+    let text = format!(
+        "[{}]",
+        data.iter()
+            .map(|r| format!(
+                "[{}]",
+                r.iter().map(u64::to_string).collect::<Vec<_>>().join(",")
+            ))
+            .collect::<Vec<_>>()
+            .join(",")
+    );
+    (text, data)
+}
+
+/// Column sums and averages, as Maxima writes them in one-line form.
+fn column_stats(data: &[Vec<u64>]) -> (String, String) {
+    fn gcd(a: u64, b: u64) -> u64 {
+        if b == 0 { a } else { gcd(b, a % b) }
+    }
+    let n = data.len() as u64;
+    let sums: Vec<u64> = (0..data[0].len())
+        .map(|c| data.iter().map(|r| r[c]).sum())
+        .collect();
+    let avgs: Vec<String> = sums
+        .iter()
+        .map(|&s| {
+            let g = gcd(s, n);
+            if n / g == 1 {
+                (s / g).to_string()
+            } else {
+                format!("{}/{}", s / g, n / g)
+            }
+        })
+        .collect();
+    let list = |v: Vec<String>| format!("[{}]", v.join(","));
+    (list(sums.iter().map(u64::to_string).collect()), list(avgs))
+}
+
+/// Inputs of tens to hundreds of kilobytes, larger than any pipe or read
+/// buffer on the way: a table goes in, its column sums and averages and the
+/// whole table come back. The output starts while the input has not all
+/// been read yet (the second table follows the first table's echo), which
+/// would deadlock a server that wrote all input before reading output.
+#[test]
+#[ignore = "needs a real Maxima and takes a while"]
+fn large_payloads() {
+    let running = start();
+    let addr = running.addr;
+    // Some image builds (GCL) take longer than a request waits in the queue.
+    let t0 = Instant::now();
+    while request(addr, "GET", "/readyz", "").status != 200 {
+        assert!(t0.elapsed() < Duration::from_secs(900), "not ready");
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    let squash = |s: &str| s.chars().filter(|c| !c.is_whitespace()).collect::<String>();
+    for (rows, cols) in [(200, 10), (2_000, 10), (4_000, 10)] {
+        let (t1, d1) = table(rows, cols, 1);
+        let (t2, d2) = table(rows / 2, cols, 2);
+        let (sums1, avgs1) = column_stats(&d1);
+        let (sums2, _) = column_stats(&d2);
+        let input = format!(
+            "T:{t1}$ S:T[1]$ for k:2 thru length(T) do S:S+T[k]$ \
+             print(\"SUMS\", string(S))$ print(\"AVGS\", string(S/length(T)))$ \
+             print(\"ECHO\", string(T), \"END\")$ \
+             U:{t2}$ V:U[1]$ for k:2 thru length(U) do V:V+U[k]$ \
+             print(\"USUMS\", string(V))$"
+        );
+        let t0 = Instant::now();
+        let r = request(
+            addr,
+            "POST",
+            "/stack",
+            &stack_body(&input, 60_000, "!ploturl!"),
+        );
+        let out = String::from_utf8_lossy(&r.body).into_owned();
+        eprintln!(
+            "{rows}x{cols}: {} kB in, {} kB out, {} in {:?}",
+            input.len() / 1024,
+            out.len() / 1024,
+            r.status,
+            t0.elapsed()
+        );
+        assert_eq!(r.status, 200, "{}", &out[..out.len().min(2000)]);
+        let flat = squash(&out);
+        assert!(
+            flat.contains(&format!("SUMS{sums1}")),
+            "sums of {rows} rows"
+        );
+        assert!(
+            flat.contains(&format!("AVGS{avgs1}")),
+            "averages of {rows} rows"
+        );
+        assert!(
+            flat.contains(&format!("ECHO{t1}END")),
+            "the table back, {rows} rows"
+        );
+        assert!(flat.contains(&format!("USUMS{sums2}")), "the second table");
+    }
 }

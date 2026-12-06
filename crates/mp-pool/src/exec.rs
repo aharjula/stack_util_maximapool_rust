@@ -370,14 +370,19 @@ impl Worker for ExecWorker {
         // Output already read past the startup nonce belongs to this run.
         let mut output = std::mem::take(&mut self.pending);
         let stdout = &mut self.stdout;
-        let run = async {
+        // Written while the output is read: an input larger than the pipe
+        // buffer, with output that starts before all of it is read, would
+        // otherwise leave Maxima waiting on a full stdout and the server on
+        // a full stdin until the timeout.
+        let write = async move {
             // Maxima may stop reading (quit()), so a failed write is not an
             // error by itself; the output decides.
             let _ = stdin.write_all(script.as_bytes()).await;
             let _ = stdin.shutdown().await;
             drop(stdin);
-            read_until(stdout, &mut output, nonce.as_bytes(), MAX_OUTPUT_BYTES).await
         };
+        let read = read_until(stdout, &mut output, nonce.as_bytes(), MAX_OUTPUT_BYTES);
+        let run = async { tokio::join!(write, read).1 };
         let outcome = tokio::time::timeout(req.timeout, run).await;
 
         let confinement = self.confinement.as_ref().expect("confined");
