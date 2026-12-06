@@ -19,7 +19,7 @@ pub mod seccomp;
 pub mod uids;
 
 use cgroup::{CgroupLimits, CgroupManager, WorkerCgroup};
-use child::{ChildPlan, MountPlan, ReportPipe};
+use child::{ChildPlan, MountPlan, Ops, ReportPipe};
 use mp_config::GlobalConfig;
 use mp_config::global::IsolationConfig;
 use serde::Serialize;
@@ -469,7 +469,6 @@ impl Isolation for Sandbox {
         lease.report = Some(pipe.read);
         let mut plan = ChildPlan {
             cgroup_procs_fd: lease.cgroup.as_ref().map(WorkerCgroup::procs_fd),
-            report: Some(pipe.write),
             ..ChildPlan::default()
         };
         if a.mount_namespace {
@@ -517,8 +516,11 @@ impl Isolation for Sandbox {
         if let Some(home) = writable.first() {
             cmd.env("HOME", home).env("TMPDIR", home);
         }
-        let plan = Arc::new(plan);
-        // SAFETY: ChildPlan::apply only makes system calls on data prepared
+        let plan = Arc::new(Ops {
+            ops: plan.ops(),
+            report: Some(pipe.write),
+        });
+        // SAFETY: Ops::apply only makes system calls on data prepared
         // here, which is what is allowed between fork and exec.
         unsafe {
             cmd.pre_exec(move || plan.apply());
