@@ -2,17 +2,82 @@
 //! Checks that the active isolation layers really hold, by running small
 //! shell scripts inside the sandbox and inspecting what they can see and do.
 //!
-//! Used by the test suite, by `maximapool sandbox-check`, and later against
-//! the SBCL fork spawner, which must pass the same checks.
+//! Used by the test suite and by `maximapool sandbox-check`. How a script
+//! is started is a [`Launcher`]: [`ExecLauncher`] runs it as the exec
+//! spawner runs workers; the SBCL fork spawner has its own launcher, which
+//! must pass the same checks.
 
 use crate::{Confinement, Isolation, Limits, Profile, Sandbox};
 use serde::Serialize;
+use std::future::Future;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::process::Stdio;
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader};
 use tokio::process::Command;
+
+/// Starts a check script, `/bin/sh -c script`, confined with `profile`.
+/// `dir` is its working directory and its only writable directory.
+pub trait Launcher: Send + Sync {
+    fn launch<'a>(
+        &'a self,
+        profile: &'a Profile,
+        script: &'a str,
+        dir: &'a Path,
+        env: &'a [(String, String)],
+    ) -> Pin<Box<dyn Future<Output = Result<Launched, String>> + Send + 'a>>;
+}
+
+/// A started check script.
+pub struct Launched {
+    pub stdout: Box<dyn AsyncRead + Send + Unpin>,
+    pub stderr: Box<dyn AsyncRead + Send + Unpin>,
+    /// Resolves once the script has exited, with whether it succeeded.
+    pub exit: Pin<Box<dyn Future<Output = bool> + Send>>,
+    pub guard: Box<dyn Confinement>,
+}
+
+/// Starts scripts the way the exec spawner starts workers.
+pub struct ExecLauncher<'s>(pub &'s dyn Isolation);
+
+impl Launcher for ExecLauncher<'_> {
+    fn launch<'a>(
+        &'a self,
+        profile: &'a Profile,
+        script: &'a str,
+        dir: &'a Path,
+        env: &'a [(String, String)],
+    ) -> Pin<Box<dyn Future<Output = Result<Launched, String>> + Send + 'a>> {
+        Box::pin(async move {
+            let mut cmd = Command::new("/bin/sh");
+            cmd.arg("-c")
+                .arg(script)
+                .current_dir(dir)
+                .envs(env.iter().map(|(k, v)| (k, v)))
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true);
+            let guard = self
+                .0
+                .confine(&mut cmd, profile, &[dir.to_path_buf()])
+                .map_err(|e| format!("confine: {e}"))?;
+            let mut child = cmd
+                .spawn()
+                .map_err(|e| format!("spawn: {}", guard.spawn_error(e)))?;
+            let stdout = child.stdout.take().expect("piped stdout");
+            let stderr = child.stderr.take().expect("piped stderr");
+            Ok(Launched {
+                stdout: Box::new(stdout),
+                stderr: Box::new(stderr),
+                exit: Box::pin(async move { child.wait().await.is_ok_and(|s| s.success()) }),
+                guard,
+            })
+        })
+    }
+}
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(tag = "result", content = "detail", rename_all = "lowercase")]
@@ -43,7 +108,7 @@ impl Report {
 }
 
 struct Ctx<'a> {
-    sandbox: &'a Sandbox,
+    launcher: &'a dyn Launcher,
     scratch: PathBuf,
     n: usize,
 }
@@ -72,24 +137,31 @@ impl Ctx<'_> {
         env: &[(&str, &Path)],
     ) -> Result<Run, String> {
         let w = self.fresh_dir(name);
-        let mut cmd = Command::new("/bin/sh");
-        cmd.arg("-c").arg(script).current_dir(&w).env("W", &w);
-        for (k, v) in env {
-            cmd.env(k, v);
+        let mut vars = vec![("W".to_string(), w.to_string_lossy().into_owned())];
+        vars.extend(
+            env.iter()
+                .map(|(k, v)| (k.to_string(), v.to_string_lossy().into_owned())),
+        );
+        let mut p = self.launcher.launch(profile, script, &w, &vars).await?;
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let finished = tokio::time::timeout(Duration::from_secs(60), async {
+            let _ = tokio::join!(
+                p.stdout.read_to_end(&mut out),
+                p.stderr.read_to_end(&mut err)
+            );
+            (&mut p.exit).await
+        })
+        .await;
+        let success = finished.map_err(|_| "timed out".to_string())?;
+        let mut stderr = String::from_utf8_lossy(&err).into_owned();
+        if let Some(step) = p.guard.failed_step().filter(|_| !success) {
+            stderr.push_str(&format!("sandbox step failed: {step}\n"));
         }
-        let guard = self
-            .sandbox
-            .confine(&mut cmd, profile, std::slice::from_ref(&w))
-            .map_err(|e| format!("confine: {e}"))?;
-        let out = tokio::time::timeout(Duration::from_secs(60), cmd.output())
-            .await
-            .map_err(|_| "timed out".to_string())?
-            .map_err(|e| format!("spawn: {}", guard.spawn_error(e)))?;
         Ok(Run {
-            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
-            success: out.status.success(),
-            guard,
+            stdout: String::from_utf8_lossy(&out).into_owned(),
+            stderr,
+            success,
+            guard: p.guard,
             writable: w,
         })
     }
@@ -140,8 +212,14 @@ fn skipped(layer: &str) -> Outcome {
 /// Runs every check. `scratch` must be an empty directory the server can
 /// write to (and, for the uid checks, chown).
 pub async fn run(sandbox: &Sandbox, scratch: &Path) -> Report {
+    run_with(sandbox, &ExecLauncher(sandbox), scratch).await
+}
+
+/// Runs every check, starting the scripts with `launcher`, which must use
+/// `sandbox`'s isolation.
+pub async fn run_with(sandbox: &Sandbox, launcher: &dyn Launcher, scratch: &Path) -> Report {
     let mut ctx = Ctx {
-        sandbox,
+        launcher,
         scratch: scratch.to_path_buf(),
         n: 0,
     };
@@ -422,30 +500,19 @@ pub async fn run(sandbox: &Sandbox, scratch: &Path) -> Report {
 
 async fn kill_check(ctx: &mut Ctx<'_>) -> Outcome {
     let w = ctx.fresh_dir("kill");
-    let mut cmd = Command::new("/bin/sh");
-    cmd.arg("-c")
-        .arg("sleep 300 & sleep 300 & echo started; wait")
-        .current_dir(&w)
-        .stdout(Stdio::piped())
-        .kill_on_drop(true);
-    let guard = match ctx
-        .sandbox
-        .confine(&mut cmd, &Profile::Worker, std::slice::from_ref(&w))
-    {
-        Ok(g) => g,
-        Err(e) => return Outcome::Fail(format!("confine: {e}")),
+    let script = "sleep 300 & sleep 300 & echo started; wait";
+    let p = match ctx.launcher.launch(&Profile::Worker, script, &w, &[]).await {
+        Ok(p) => p,
+        Err(e) => return Outcome::Fail(e),
     };
-    let mut child = match cmd.spawn() {
-        Ok(c) => c,
-        Err(e) => return Outcome::Fail(format!("spawn: {}", guard.spawn_error(e))),
-    };
-    let mut lines = BufReader::new(child.stdout.take().expect("stdout")).lines();
+    let guard = p.guard;
+    let mut lines = BufReader::new(p.stdout).lines();
     match tokio::time::timeout(Duration::from_secs(10), lines.next_line()).await {
         Ok(Ok(Some(l))) if l == "started" => {}
         other => return Outcome::Fail(format!("did not start: {other:?}")),
     }
     guard.kill();
-    if tokio::time::timeout(Duration::from_secs(5), child.wait())
+    if tokio::time::timeout(Duration::from_secs(5), p.exit)
         .await
         .is_err()
     {
