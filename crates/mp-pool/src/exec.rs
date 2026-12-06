@@ -146,10 +146,8 @@ impl ExecSpawner {
             .split_first()
             .ok_or_else(|| SpawnError("the image manifest has no command line".into()))?;
         let mut cmd = Command::new(program);
-        cmd.args(args)
-            .env_clear()
-            .env("PATH", "/usr/local/bin:/usr/bin:/bin")
-            .env("LANG", "C.UTF-8")
+        mp_maxima::process::maxima_env(&mut cmd)
+            .args(args)
             .envs(image.run_env.iter().map(|(k, v)| (k, v)))
             .current_dir(&dir)
             .stdin(Stdio::piped())

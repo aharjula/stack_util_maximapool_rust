@@ -11,6 +11,25 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 
+/// The search path every Maxima process gets.
+pub const MAXIMA_PATH: &str = "/usr/local/bin:/usr/bin:/bin";
+
+/// The locale every Maxima process gets. STACK needs Unicode strings with
+/// UTF-8 input and output. SBCL and GCL provide that whatever the locale,
+/// but CLISP chooses its encoding from the locale each time it starts, and
+/// under `C` or no locale it reads and writes non-ASCII text as `?`.
+pub const MAXIMA_LANG: &str = "C.UTF-8";
+
+/// Gives `cmd` the environment of a Maxima process: nothing from the
+/// server's own environment but [`MAXIMA_PATH`] and [`MAXIMA_LANG`], so
+/// that probes, image builds, smoke tests and workers all run alike,
+/// whatever the service was started with.
+pub fn maxima_env(cmd: &mut Command) -> &mut Command {
+    cmd.env_clear()
+        .env("PATH", MAXIMA_PATH)
+        .env("LANG", MAXIMA_LANG)
+}
+
 #[derive(Debug)]
 pub struct RunOutput {
     /// stdout and stderr, interleaved in arrival order per stream (stderr is

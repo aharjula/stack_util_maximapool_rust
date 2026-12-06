@@ -469,3 +469,33 @@ fn large_payloads() {
         assert!(flat.contains(&format!("USUMS{sums2}")), "the second table");
     }
 }
+
+/// STACK assumes a Maxima whose strings are Unicode and whose input and
+/// output are UTF-8: five characters, one of them from outside Latin-1,
+/// make a string of length five that comes back as it went in.
+#[test]
+#[ignore = "needs a real Maxima and takes a while"]
+fn unicode_in_and_out() {
+    let running = start();
+    let addr = running.addr;
+    let t0 = Instant::now();
+    while request(addr, "GET", "/readyz", "").status != 200 {
+        assert!(t0.elapsed() < Duration::from_secs(900), "not ready");
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    let input = "s:sconcat(\"äöũé\",unicode(8704))$ \
+                 print(\"LEN\", slength(s), is(slength(s)=5))$ \
+                 print(\"STR\", s, \"END\")$ print(\"CODE\", cint(charat(s,5)))$";
+    let r = request(
+        addr,
+        "POST",
+        "/stack",
+        &stack_body(input, 10_000, "!ploturl!"),
+    );
+    let out = String::from_utf8_lossy(&r.body).into_owned();
+    eprintln!("unicode: {} {:?}", r.status, out.trim());
+    assert_eq!(r.status, 200);
+    assert!(out.contains("LEN 5 true"), "{out}");
+    assert!(out.contains("STR äöũé∀ END"), "{out}");
+    assert!(out.contains("CODE 8704"), "{out}");
+}

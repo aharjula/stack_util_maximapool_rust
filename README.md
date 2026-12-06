@@ -65,6 +65,13 @@ for STACK only, not for the internet:
     of the memory.
   - Distribution packages are usually built on GCL. For SBCL, build Maxima
     from source; the Dockerfile's `maxima` stage is a working recipe.
+- **A `C.UTF-8` locale** if an endpoint runs Maxima on CLISP. STACK needs
+  Unicode text with UTF-8 input and output. MaximaPool runs every Maxima
+  process with `LANG=C.UTF-8`, whatever the service's own locale. SBCL and
+  GCL handle Unicode under any locale, but CLISP chooses its encoding from
+  the locale. glibc 2.35 and newer have `C.UTF-8` built in. Every image
+  build checks that Unicode text comes back intact and fails if it does
+  not.
 - **gnuplot**, for plots (`gnuplot-nox` is enough).
 - **Memory:** a waiting worker needs about 15–25 MB, or under 10 MB with
   the fork spawner. Each worker may use up to 1 GiB while it evaluates.

@@ -89,7 +89,8 @@ pub async fn probe_binary(
     }
 
     let mut cmd = Command::new(binary);
-    cmd.arg("--list-avail")
+    crate::process::maxima_env(&mut cmd)
+        .arg("--list-avail")
         .env("MAXIMA_USERDIR", scratch_dir)
         .current_dir(scratch_dir);
     let installs = match run_with_input(cmd, "", timeout, hook).await {
@@ -158,7 +159,8 @@ async fn probe_install(
         script.push_str(CLISP_RUNTIME_SCRIPT);
     }
     let mut cmd = Command::new(binary);
-    cmd.arg(format!("--use-version={version}"))
+    crate::process::maxima_env(&mut cmd)
+        .arg(format!("--use-version={version}"))
         .arg(format!("--lisp={}", lisp.maxima_name()))
         .arg("--very-quiet")
         .arg(format!("--batch-string={script}"))

@@ -252,10 +252,8 @@ impl Mother {
             .split_first()
             .ok_or("the image manifest has no command line")?;
         let mut cmd = Command::new(program);
-        cmd.args(args)
-            .env_clear()
-            .env("PATH", "/usr/local/bin:/usr/bin:/bin")
-            .env("LANG", "C.UTF-8")
+        mp_maxima::process::maxima_env(&mut cmd)
+            .args(args)
             .envs(self.env.iter().map(|(k, v)| (k, v)))
             .current_dir(&self.dir)
             .stdin(Stdio::piped())

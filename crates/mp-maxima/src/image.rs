@@ -417,7 +417,8 @@ async fn build_in(
     );
 
     let mut cmd = Command::new(&install.binary);
-    cmd.arg(format!("--use-version={}", install.version))
+    crate::process::maxima_env(&mut cmd)
+        .arg(format!("--use-version={}", install.version))
         .arg(format!("--lisp={}", install.lisp.maxima_name()))
         .env("MAXIMA_USERDIR", &userdir)
         .current_dir(image_dir);
@@ -511,6 +512,10 @@ async fn build_in(
 
 /// Starts the image like a pool worker would and checks that it is the
 /// expected Maxima and STACK, and that plotting works.
+/// What the smoke test's Unicode line must print: the length (5
+/// characters, one of them outside Latin-1) and the text as it went in.
+const UNICODE_EXPECTED: &str = "5 äöũé∀";
+
 async fn smoke_test(
     req: &BuildRequest<'_>,
     image_dir: &Path,
@@ -528,12 +533,16 @@ async fn smoke_test(
         "{}linel:100000$\nprint(sconcat(\"MPSMOKE|VERSION|\", MAXIMA_VERSION_STR))$\n\
          print(sconcat(\"MPSMOKE|STACK|\", stackmaximaversion))$\n\
          MPSMOKE_PLOT:plot(x^2, [x,-1,1])$\n\
+         MPSMOKE_U:sconcat(\"äöũé\", unicode(8704))$\n\
+         print(sconcat(\"MPSMOKE|UNICODE|\", slength(MPSMOKE_U), \" \", MPSMOKE_U))$\n\
          print(sconcat(\"MPSMOKE|DONE|\", \"ok\"))$\n\
          quit();\n",
         process_setup(&work, &output)
     );
     let mut cmd = Command::new(&run_argv[0]);
-    cmd.args(&run_argv[1..]).current_dir(&tmp);
+    crate::process::maxima_env(&mut cmd)
+        .args(&run_argv[1..])
+        .current_dir(&tmp);
     for (k, v) in run_env {
         cmd.env(k, v);
     }
@@ -582,6 +591,17 @@ async fn smoke_test(
     if stack != library_version {
         return Err(fail(format!(
             "image reports STACK library version '{stack}', expected {library_version}"
+        )));
+    }
+    let unicode = field("UNICODE").unwrap_or_default();
+    if unicode != UNICODE_EXPECTED {
+        return Err(fail(format!(
+            "the image does not keep Unicode text intact: the length and text of \
+             \"äöũé\" followed by unicode(8704) came back as '{unicode}', expected \
+             '{UNICODE_EXPECTED}'. STACK needs Unicode strings with UTF-8 input and output. \
+             Maxima runs with LANG={}; with CLISP, check that this locale is installed \
+             ('locale -a'), or use another Lisp",
+            crate::process::MAXIMA_LANG
         )));
     }
     let has_svg = std::fs::read_dir(&output)

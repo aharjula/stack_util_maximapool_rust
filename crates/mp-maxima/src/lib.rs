@@ -25,7 +25,12 @@
 //!    image is built from: paths pointing at the endpoint's STACK sources,
 //!    the selected version, gnuplot, and per-worker directories.
 //! 6. [`image`]: load it all into Maxima, save the image, and smoke-test the
-//!    result; keep it under the state directory, named by its fingerprint.
+//!    result (versions, a plot, and Unicode text in and out); keep it under
+//!    the state directory, named by its fingerprint.
+//!
+//! Every Maxima process, from probes to workers, runs with the same clean
+//! environment ([`process::maxima_env`]): a fixed `PATH` and
+//! `LANG=C.UTF-8`, nothing from the service's own environment.
 //!
 //! [`process`] runs these short-lived Maxima processes and [`version`]
 //! compares Maxima version numbers. Every process started here is confined
