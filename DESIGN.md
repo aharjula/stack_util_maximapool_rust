@@ -248,6 +248,9 @@ Rewritten:
   with the partial output.
 - Cleanup: the temp dir is removed immediately after the response or kill, and
   the uid goes to the back of the free queue. A startup sweep removes stale dirs.
+  Cleanup runs on a blocking thread, not on the request path. It kills the
+  worker, reaps the server's own child, and only then releases the
+  confinement. An unreaped child is a zombie that still carries the worker uid.
 
 ## 9. Isolation (Q4, Q20, Q21)
 

@@ -195,11 +195,15 @@ impl Worker for ExecWorker {
             ExecStatus::Completed | ExecStatus::TimedOut => collect_files(&self.dir.join("output")),
             _ => Vec::new(),
         };
-        ExecResult {
+        let result = ExecResult {
             status,
             output: String::from_utf8_lossy(&output).into_owned(),
             files,
-        }
+        };
+        // Killing, reaping and handing the uid and directory back take a
+        // moment; the response should not wait for them.
+        tokio::task::spawn_blocking(move || drop(self));
+        result
     }
 
     fn memory_bytes(&self) -> Option<u64> {
@@ -218,6 +222,16 @@ impl Drop for ExecWorker {
             unsafe {
                 libc::killpg(pgid, libc::SIGKILL);
             }
+        }
+        if let Some(c) = &self.confinement {
+            c.kill();
+        }
+        // Reap our child before the confinement is released: until then it
+        // is a zombie that still carries the worker uid, and the sandbox
+        // would see the uid as busy.
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while matches!(self.child.try_wait(), Ok(None)) && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(2));
         }
         // Dropping the confinement kills the rest and hands the directory
         // back; then it can be removed.
