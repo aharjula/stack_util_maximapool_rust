@@ -237,7 +237,15 @@ which the kernel refuses once the pid namespace is unshared."
 (defconstant +step-single-thread+ 18 "Step::SingleThread")
 
 (defun thread-count ()
-  (length (directory "/proc/self/task/*/")))
+  "The Threads: line of /proc/self/status. Not a listing of
+/proc/self/task: DIRECTORY signals an error when a thread exits while it
+resolves the entries, which is just what happens after the finalizer
+thread is stopped."
+  (with-open-file (s "/proc/self/status")
+    (loop for line = (read-line s nil)
+          while line
+          when (and (> (length line) 8) (string= "Threads:" line :end2 8))
+            return (parse-integer line :start 8))))
 
 (defun single-thread ()
   "Fails the plan unless this process is down to exactly one thread. A
