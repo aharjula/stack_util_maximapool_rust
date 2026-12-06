@@ -114,6 +114,107 @@ pub fn generate_for(
     generate(&read(installhelper)?, &read(units)?, site)
 }
 
+/// Compares the unit definitions of a supplied `maximalocal.mac` with those
+/// of the endpoint's STACK sources (`casstring.units.class.php`).
+///
+/// STACK writes its unit lists into `maximalocal.mac` when the file is
+/// generated, so a file copied from a site's healthcheck page carries the
+/// units of the STACK version that site ran at the time. When an endpoint's
+/// STACK sources are later moved to another version and the file is kept,
+/// the questions run with the old units, which shows up only as odd unit
+/// answers. Returns a warning describing the difference, or `None` when the
+/// units agree or cannot be compared (no unit lists in the file, or sources
+/// older than STACK 3.5 or not understood).
+pub fn units_differ(supplied: &str, units_php: &str) -> Option<String> {
+    let expected = units_block(units_php).ok()?;
+    let found = unit_lists(supplied);
+    if found.is_empty() {
+        return None;
+    }
+    let expected = unit_lists(&expected);
+    let mut differences = Vec::new();
+    for (name, want) in &expected {
+        let Some((_, have)) = found.iter().find(|(n, _)| n == name) else {
+            differences.push(format!("{name} is missing"));
+            continue;
+        };
+        if squash(have) == squash(want) {
+            continue;
+        }
+        if name.ends_with("_code") {
+            let (have, want) = (list_items(have), list_items(want));
+            let only = |a: &[String], b: &[String]| -> Vec<String> {
+                a.iter().filter(|x| !b.contains(x)).cloned().collect()
+            };
+            let (missing, extra) = (only(&want, &have), only(&have, &want));
+            let mut what = Vec::new();
+            if !missing.is_empty() {
+                what.push(format!("lacks {}", missing.join(" ")));
+            }
+            if !extra.is_empty() {
+                what.push(format!("has {} not in the sources", extra.join(" ")));
+            }
+            if what.is_empty() {
+                what.push("has them in another order".into());
+            }
+            differences.push(format!("{name} {}", what.join(" and ")));
+        } else {
+            differences.push(format!("{name} differs"));
+        }
+    }
+    if differences.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "the units in the supplied maximalocal.mac differ from those of the endpoint's STACK \
+         sources ({}); the file is probably from another STACK version. Remove it to have it \
+         generated from the sources, or replace it with the one from this STACK version's \
+         healthcheck page",
+        differences.join("; ")
+    ))
+}
+
+/// [`units_differ`] for an endpoint directory: compares with the endpoint's
+/// `stack/stack/cas/casstring.units.class.php`, if it has one.
+pub fn supplied_units_warning(supplied: &str, endpoint_dir: &Path) -> Option<String> {
+    let php =
+        std::fs::read_to_string(endpoint_dir.join(mp_config::discovery::STACK_UNITS_PHP)).ok()?;
+    units_differ(supplied, &php)
+}
+
+/// The `stack_unit_*:[...]` assignments of a `maximalocal.mac`, as name and
+/// list text.
+fn unit_lists(mac: &str) -> Vec<(String, String)> {
+    mac.lines()
+        .filter_map(|l| {
+            let (name, rest) = l.trim().split_once(':')?;
+            if !name.starts_with("stack_unit_") {
+                return None;
+            }
+            Some((
+                name.to_string(),
+                rest.trim().trim_end_matches(',').to_string(),
+            ))
+        })
+        .collect()
+}
+
+/// A list without whitespace, for comparing.
+fn squash(list: &str) -> String {
+    list.chars().filter(|c| !c.is_whitespace()).collect()
+}
+
+/// The items of a list of unit codes, `[m, l, L]`.
+fn list_items(list: &str) -> Vec<String> {
+    list.trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .split(',')
+        .map(|x| x.trim().to_string())
+        .filter(|x| !x.is_empty())
+        .collect()
+}
+
 /// Generates `maximalocal.mac` from the texts of `installhelper.class.php`
 /// and `casstring.units.class.php`.
 pub fn generate(
@@ -530,6 +631,39 @@ impl<'a> Lexer<'a> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn notices_units_from_another_stack_version() {
+        let block = units_block(UNITS).unwrap();
+        let file = format!("STACK_SETUP(ex):=block(\n{block}    true)$\n");
+        assert_eq!(units_differ(&file, UNITS), None);
+        // Whitespace does not matter.
+        assert_eq!(units_differ(&file.replace(", ", ","), UNITS), None);
+
+        let old = file.replace(
+            "stack_unit_si_prefix_code:[k, u]",
+            "stack_unit_si_prefix_code:[k, q, Q]",
+        );
+        let w = units_differ(&old, UNITS).expect("a difference");
+        assert!(
+            w.contains("stack_unit_si_prefix_code lacks u and has q Q not in the sources"),
+            "{w}"
+        );
+        let old = file.replace(
+            "stack_unit_si_prefix_multiplier:[10^3",
+            "stack_unit_si_prefix_multiplier:[1000",
+        );
+        assert!(
+            units_differ(&old, UNITS)
+                .unwrap()
+                .contains("stack_unit_si_prefix_multiplier differs")
+        );
+
+        // Nothing to compare: no unit lists in the file, or sources older
+        // than STACK 3.5.
+        assert_eq!(units_differ("STACK_SETUP(ex):=block(true)$", UNITS), None);
+        assert_eq!(units_differ(&old, "<?php class x {}"), None);
+    }
+
     const UNITS: &str = r#"<?php
 class stack_cas_casstring_units {
     // A comment with 'quotes'.
@@ -687,6 +821,7 @@ class stack_cas_casstring_units {
                             .join("\n")
                     };
                     assert_eq!(strip(&text), strip(&expected), "{tag}");
+                    assert_eq!(units_differ(&expected, &units), None, "{tag}");
                     checked += 1;
                 }
                 Err(e) => refused.push(format!("{tag}: {e}")),
@@ -698,5 +833,58 @@ class stack_cas_casstring_units {
             refused.join("\n")
         );
         assert!(checked > 0);
+    }
+
+    /// With the references of `identical_to_stacks_php_output`: a release's
+    /// file checked against every other release's sources warns exactly
+    /// when their unit definitions differ.
+    #[test]
+    #[ignore = "needs MP_TEST_STACK_REFS"]
+    fn units_warning_across_stack_releases() {
+        let Ok(dir) = std::env::var("MP_TEST_STACK_REFS") else {
+            return;
+        };
+        let dir = Path::new(&dir);
+        let mut releases = Vec::new();
+        for entry in std::fs::read_dir(dir.join("orig")).unwrap() {
+            let tag = entry.unwrap().file_name().to_string_lossy().into_owned();
+            let file = std::fs::read_to_string(dir.join("ref").join(format!("{tag}.mac")));
+            let php = std::fs::read_to_string(
+                dir.join("orig")
+                    .join(&tag)
+                    .join("casstring.units.class.php"),
+            );
+            if let (Ok(file), Ok(php)) = (file, php) {
+                if let Ok(block) = units_block(&php) {
+                    releases.push((tag, file, php, block));
+                }
+            }
+        }
+        let (mut warned, mut same) = (0, 0);
+        for (a, file, _, block_a) in &releases {
+            for (b, _, php, block_b) in &releases {
+                let w = units_differ(file, php);
+                assert_eq!(
+                    w.is_some(),
+                    block_a != block_b,
+                    "{a} file, {b} sources: {w:?}"
+                );
+                if w.is_some() {
+                    warned += 1;
+                } else {
+                    same += 1;
+                }
+            }
+        }
+        let sample = releases
+            .iter()
+            .find(|(t, ..)| t == "v4.4.0")
+            .zip(releases.iter().find(|(t, ..)| t == "HEAD"))
+            .and_then(|((_, f, ..), (_, _, p, _))| units_differ(f, p));
+        eprintln!(
+            "{} releases: {warned} pairs warned, {same} pairs agree; v4.4.0 file with HEAD sources: {sample:?}",
+            releases.len()
+        );
+        assert!(warned > 0 && same > 0);
     }
 }

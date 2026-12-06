@@ -241,6 +241,7 @@ gets one generated from its STACK sources, without PHP (`mp_maxima::maximalocal`
 - Verified against STACK's own PHP, run with stubbed Moodle functions, for every release tag: byte-identical (apart from the date line) for all 57 releases from 3.5 to the current development head. Releases before 3.5 have no unit definitions and are refused.
 - The generator refuses a STACK whose `installhelper.class.php` sets an unknown `STACK_SETUP` variable or lacks the template's markers, so a future change cannot silently produce a different file. `maximapool check` runs the generator and reports this.
 - A supplied file always takes precedence. When generating, the source fingerprint covers the two PHP files instead of `maximalocal.mac`.
+- A supplied file whose `stack_unit_*` lists differ from the sources' (an old healthcheck copy kept across a STACK upgrade, a problem seen with existing pools) gives a warning in `check` and in every build, naming the unit codes missing or extra. Checked across all release pairs: it warns exactly when the two releases' unit definitions differ.
 
 ## 7. Image building (Q15, Q31, Q32)
 

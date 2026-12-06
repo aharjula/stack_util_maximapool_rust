@@ -133,6 +133,12 @@ Plugins → Question types → STACK → Healthcheck*). A supplied file always
 takes precedence. Releases older than 3.5 need one, and so would a future
 STACK whose file MaximaPool does not recognise; `check` says so.
 
+A supplied file carries the units of the STACK version it was copied
+from. When its unit definitions differ from the endpoint's STACK sources
+(typically a file kept when the endpoint moved to a newer STACK), `check`
+and every build warn, naming the units that differ. Remove the file to
+have it generated, or replace it.
+
 ### Checking and starting
 
 ```sh

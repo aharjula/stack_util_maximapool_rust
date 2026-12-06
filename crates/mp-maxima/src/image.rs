@@ -213,7 +213,11 @@ fn plan(req: &BuildRequest<'_>, warnings: &mut Vec<String>) -> Result<Plan, Buil
 
     // Inputs.
     let maximalocal = match &src.maximalocal {
-        Maximalocal::File(p) => std::fs::read_to_string(p).map_err(io_err("cannot read", p))?,
+        Maximalocal::File(p) => {
+            let text = std::fs::read_to_string(p).map_err(io_err("cannot read", p))?;
+            warnings.extend(crate::maximalocal::supplied_units_warning(&text, &src.dir));
+            text
+        }
         Maximalocal::Generated {
             installhelper,
             units,

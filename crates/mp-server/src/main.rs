@@ -282,6 +282,7 @@ fn fill_report(cfg: &GlobalConfig, report: &mut Report) {
         let mut problems = Vec::new();
         let mut fingerprint = None;
         let mut maximalocal = None;
+        let mut warnings = ep.warnings;
         match &ep.outcome {
             Ok(src) => {
                 match fingerprint_endpoint_sources(src) {
@@ -289,7 +290,15 @@ fn fill_report(cfg: &GlobalConfig, report: &mut Report) {
                     Err(e) => problems.push(format!("cannot read sources: {e}")),
                 }
                 maximalocal = Some(match &src.maximalocal {
-                    Maximalocal::File(_) => "supplied",
+                    Maximalocal::File(p) => {
+                        match std::fs::read_to_string(p) {
+                            Ok(text) => warnings.extend(
+                                mp_maxima::maximalocal::supplied_units_warning(&text, &src.dir),
+                            ),
+                            Err(e) => problems.push(format!("cannot read {}: {e}", p.display())),
+                        }
+                        "supplied"
+                    }
                     Maximalocal::Generated {
                         installhelper,
                         units,
@@ -323,7 +332,7 @@ fn fill_report(cfg: &GlobalConfig, report: &mut Report) {
             dir: ep.dir.display().to_string(),
             ok: problems.is_empty(),
             problems,
-            warnings: ep.warnings,
+            warnings,
             source_fingerprint: fingerprint,
             maximalocal,
         });
