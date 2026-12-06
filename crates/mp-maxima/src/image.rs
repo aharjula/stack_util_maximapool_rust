@@ -154,19 +154,20 @@ pub async fn ensure_image(req: &BuildRequest<'_>) -> BuildReport {
     BuildReport { outcome, warnings }
 }
 
-async fn ensure_image_inner(
-    req: &BuildRequest<'_>,
-    warnings: &mut Vec<String>,
-) -> Result<BuildOutcome, BuildError> {
+/// What an image would be built from, and its fingerprint.
+struct Plan {
+    rewritten: crate::rewrite::Rewritten,
+    libraries: Vec<String>,
+    library_version: String,
+    fingerprint: String,
+}
+
+/// Reads the sources and derives everything the image depends on; nothing is
+/// written.
+fn plan(req: &BuildRequest<'_>, warnings: &mut Vec<String>) -> Result<Plan, BuildError> {
     let src = req.source;
     let install = req.install;
-    let ep_dir = endpoint_state_dir(req.state_dir, &src.name);
-    let logs_dir = ep_dir.join("logs");
-    let images_dir = ep_dir.join("images");
-    for d in [&ep_dir, &logs_dir, &images_dir] {
-        std::fs::create_dir_all(d).map_err(io_err("cannot create", d))?;
-    }
-    let _lock = BuildLock::acquire(&ep_dir.join(".lock"))?;
+    let logs_dir = endpoint_state_dir(req.state_dir, &src.name).join("logs");
 
     // Inputs.
     let maximalocal = std::fs::read_to_string(&src.maximalocal)
@@ -216,7 +217,38 @@ async fn ensure_image_inner(
         )
         .component("core", rewritten.core.as_bytes())
         .component("libraries", libraries.join(",").as_bytes());
-    let fingerprint = fp.finish().to_hex();
+    Ok(Plan {
+        rewritten,
+        libraries,
+        library_version,
+        fingerprint: fp.finish().to_hex(),
+    })
+}
+
+/// The fingerprint the endpoint's image would have, without building it.
+/// Equal to the served image's fingerprint exactly when nothing changed.
+pub fn image_fingerprint(req: &BuildRequest<'_>) -> Result<String, BuildError> {
+    plan(req, &mut Vec::new()).map(|p| p.fingerprint)
+}
+
+async fn ensure_image_inner(
+    req: &BuildRequest<'_>,
+    warnings: &mut Vec<String>,
+) -> Result<BuildOutcome, BuildError> {
+    let src = req.source;
+    let ep_dir = endpoint_state_dir(req.state_dir, &src.name);
+    let logs_dir = ep_dir.join("logs");
+    let images_dir = ep_dir.join("images");
+    for d in [&ep_dir, &logs_dir, &images_dir] {
+        std::fs::create_dir_all(d).map_err(io_err("cannot create", d))?;
+    }
+    let _lock = BuildLock::acquire(&ep_dir.join(".lock"))?;
+    let Plan {
+        rewritten,
+        libraries,
+        library_version,
+        fingerprint,
+    } = plan(req, warnings)?;
 
     if !req.force
         && let Some(m) = current_manifest(req.state_dir, &src.name)
