@@ -18,7 +18,8 @@
 //! ```
 
 use crate::probe::{Probe, binary_identity};
-use crate::process::{CommandHook, maxima_string, run_with_input, tail};
+use crate::process::{Confine, maxima_string, run_with_input, tail};
+use mp_sandbox::{Isolation, Profile};
 use crate::rewrite::{
     REWRITE_VERSION, RewriteParams, build_phase_script, libraries_to_load, process_setup, rewrite_maximalocal,
 };
@@ -73,7 +74,7 @@ pub struct BuildRequest<'a> {
     pub smoke_timeout: Duration,
     /// Rebuild even if the fingerprint matches.
     pub force: bool,
-    pub hook: CommandHook<'a>,
+    pub isolation: &'a dyn Isolation,
 }
 
 #[derive(Debug)]
@@ -279,7 +280,12 @@ async fn build_in(
         .env("MAXIMA_USERDIR", &userdir)
         .current_dir(image_dir);
     let started = Instant::now();
-    let out = run_with_input(cmd, &script, req.build_timeout, req.hook)
+    let confine = Confine {
+        isolation: req.isolation,
+        profile: Profile::Build,
+        writable: vec![image_dir.to_path_buf()],
+    };
+    let out = run_with_input(cmd, &script, req.build_timeout, &confine)
         .await
         .map_err(|e| BuildError::new(format!("cannot start {}: {e}", install.binary.display())))?;
     let build_seconds = started.elapsed().as_secs_f64();
@@ -291,6 +297,9 @@ async fn build_in(
     };
     if out.timed_out {
         return Err(fail(format!("image build timed out after {:?}", req.build_timeout)));
+    }
+    if out.oom_killed {
+        return Err(fail("image build hit its memory limit".into()));
     }
     if !out.output.contains(LOADED_MARKER) {
         return Err(fail(format!(
@@ -374,7 +383,12 @@ async fn smoke_test(
     for (k, v) in run_env {
         cmd.env(k, v);
     }
-    let out = run_with_input(cmd, &script, req.smoke_timeout, req.hook)
+    let confine = Confine {
+        isolation: req.isolation,
+        profile: Profile::Worker,
+        writable: vec![tmp.clone()],
+    };
+    let out = run_with_input(cmd, &script, req.smoke_timeout, &confine)
         .await
         .map_err(|e| BuildError::new(format!("cannot start the image: {e}")))?;
     let log = image_dir.join("smoke.log");
@@ -385,6 +399,9 @@ async fn smoke_test(
     };
     if out.timed_out {
         return Err(fail(format!("no answer within {:?}", req.smoke_timeout)));
+    }
+    if out.oom_killed {
+        return Err(fail("the image hit the worker memory limit".into()));
     }
     let field = |key: &str| {
         out.output.lines().find_map(|l| {

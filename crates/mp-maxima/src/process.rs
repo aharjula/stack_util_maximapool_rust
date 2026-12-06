@@ -1,17 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Running a short-lived Maxima process: feed it a script on stdin, collect
-//! its output, and kill its whole process group if it overruns.
+//! its output, and kill its whole process tree if it overruns.
 
+use mp_sandbox::{Isolation, Profile};
+use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
-
-/// Called on every command before it is started. Milestone 3 uses this to
-/// apply the isolation layers; until then [`no_hook`] is used.
-pub type CommandHook<'a> = &'a (dyn Fn(&mut Command) + Sync);
-
-pub fn no_hook(_: &mut Command) {}
 
 #[derive(Debug)]
 pub struct RunOutput {
@@ -20,23 +16,36 @@ pub struct RunOutput {
     pub output: String,
     pub exit_code: Option<i32>,
     pub timed_out: bool,
+    /// The memory limit was hit (only known with cgroups).
+    pub oom_killed: bool,
 }
 
-/// Runs `cmd` with `stdin_script` written to its stdin, which is then
-/// closed. The process gets its own process group, which is killed as a
-/// whole on timeout so that helpers such as gnuplot do not linger.
+/// How a process is confined: the isolation, its profile and the only
+/// directories it may write to.
+pub struct Confine<'a> {
+    pub isolation: &'a dyn Isolation,
+    pub profile: Profile,
+    pub writable: Vec<PathBuf>,
+}
+
+/// Runs `cmd` confined, with `stdin_script` written to its stdin, which is
+/// then closed. On timeout the whole process tree is killed: through the
+/// confinement (cgroup or uid) and the process group, so that helpers such as
+/// gnuplot do not linger.
 pub async fn run_with_input(
     mut cmd: Command,
     stdin_script: &str,
     timeout: Duration,
-    hook: CommandHook<'_>,
+    confine: &Confine<'_>,
 ) -> std::io::Result<RunOutput> {
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .process_group(0)
         .kill_on_drop(true);
-    hook(&mut cmd);
+    let guard = confine
+        .isolation
+        .confine(&mut cmd, &confine.profile, &confine.writable)?;
     let mut child = cmd.spawn()?;
     let pid = child.id();
 
@@ -70,18 +79,24 @@ pub async fn run_with_input(
         Ok(res) => {
             let (out, status) = res?;
             kill_group(pid);
+            let oom_killed = guard.oom_killed();
+            drop(guard);
             Ok(RunOutput {
                 output: String::from_utf8_lossy(&out).into_owned(),
                 exit_code: status.code(),
                 timed_out: false,
+                oom_killed,
             })
         }
         Err(_) => {
+            guard.kill();
             kill_group(pid);
+            drop(guard);
             Ok(RunOutput {
                 output: String::new(),
                 exit_code: None,
                 timed_out: true,
+                oom_killed: false,
             })
         }
     }
@@ -120,12 +135,21 @@ pub fn maxima_string(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mp_sandbox::NoIsolation;
+
+    fn none() -> Confine<'static> {
+        Confine {
+            isolation: &NoIsolation,
+            profile: Profile::Worker,
+            writable: Vec::new(),
+        }
+    }
 
     #[tokio::test]
     async fn feeds_stdin_and_collects_output() {
         let mut cmd = Command::new("sh");
         cmd.arg("-c").arg("cat; echo err >&2");
-        let r = run_with_input(cmd, "hello\n", Duration::from_secs(5), &no_hook)
+        let r = run_with_input(cmd, "hello\n", Duration::from_secs(5), &none())
             .await
             .unwrap();
         assert_eq!(r.output, "hello\nerr\n");
@@ -139,7 +163,7 @@ mod tests {
         let mut cmd = Command::new("sh");
         cmd.arg("-c")
             .arg(format!("(sleep 1; touch {}) & sleep 10", marker.display()));
-        let r = run_with_input(cmd, "", Duration::from_millis(200), &no_hook)
+        let r = run_with_input(cmd, "", Duration::from_millis(200), &none())
             .await
             .unwrap();
         assert!(r.timed_out);

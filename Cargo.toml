@@ -17,6 +17,7 @@ rust-version = "1.85"
 [workspace.dependencies]
 mp-config = { path = "crates/mp-config" }
 mp-maxima = { path = "crates/mp-maxima" }
+mp-sandbox = { path = "crates/mp-sandbox" }
 
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

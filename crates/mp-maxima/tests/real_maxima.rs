@@ -10,7 +10,6 @@ use mp_config::binaries::find_in_path;
 use mp_config::discover_endpoints;
 use mp_maxima::image::{ensure_image, BuildOutcome, BuildRequest};
 use mp_maxima::probe::probe_binary;
-use mp_maxima::process::no_hook;
 use mp_maxima::select::select_installation;
 use mp_maxima::stack_sources::supported_maxima_versions;
 use std::path::PathBuf;
@@ -40,7 +39,7 @@ async fn builds_and_reuses_an_image() {
     let scratch = root.path().join("scratch");
     std::fs::create_dir_all(&scratch).unwrap();
 
-    let probe = probe_binary(&maxima, &scratch, Duration::from_secs(60), &no_hook).await;
+    let probe = probe_binary(&maxima, &scratch, Duration::from_secs(60), &mp_sandbox::NoIsolation).await;
     assert!(probe.errors.is_empty(), "{:?}", probe.errors);
     let d = discover_endpoints(&root.path().join("endpoints")).unwrap();
     let src = d.get("test").unwrap().outcome.clone().unwrap();
@@ -56,7 +55,7 @@ async fn builds_and_reuses_an_image() {
         build_timeout: Duration::from_secs(600),
         smoke_timeout: Duration::from_secs(60),
         force: false,
-        hook: &no_hook,
+        isolation: &mp_sandbox::NoIsolation,
     };
     let first = ensure_image(&req).await;
     assert_eq!(first.warnings.len(), 1, "optimised-style warning: {:?}", first.warnings);

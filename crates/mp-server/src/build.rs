@@ -8,7 +8,7 @@ use mp_config::binaries::find_in_path;
 use mp_config::{discover_endpoints, resolve_maxima_binaries, GlobalConfig};
 use mp_maxima::image::{ensure_image, BuildOutcome, BuildRequest};
 use mp_maxima::probe::{probe_all, BinaryProbe};
-use mp_maxima::process::no_hook;
+use mp_sandbox::{Sandbox, SandboxSettings};
 use mp_maxima::select::select_installation;
 use mp_maxima::stack_sources::supported_maxima_versions;
 use serde::Serialize;
@@ -89,6 +89,15 @@ pub async fn build(cfg: &GlobalConfig, only: &[String], force: bool) -> BuildSum
         return s;
     }
 
+    let sandbox = match Sandbox::new(SandboxSettings::from_config(cfg)) {
+        Ok(s) => s,
+        Err(e) => {
+            s.errors.push(e.to_string());
+            return s;
+        }
+    };
+    s.warnings.extend(sandbox.warnings().iter().cloned());
+
     let bins = resolve_maxima_binaries(cfg);
     s.warnings.extend(bins.warnings);
     s.errors.extend(bins.errors);
@@ -98,7 +107,18 @@ pub async fn build(cfg: &GlobalConfig, only: &[String], force: bool) -> BuildSum
         s.errors.push(format!("cannot create state_dir {}: {e}", cfg.state_dir.display()));
         return s;
     }
-    let probes = probe(&binary_paths, &cfg.state_dir, &mut s).await;
+    if sandbox.active().separate_uids {
+        let blocked = mp_sandbox::untraversable_ancestors(&cfg.state_dir);
+        if !blocked.is_empty() {
+            s.errors.push(format!(
+                "worker uids cannot reach state_dir {}: no 'x' permission for others on {}",
+                cfg.state_dir.display(),
+                blocked.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", ")
+            ));
+            return s;
+        }
+    }
+    let probes = probe(&binary_paths, &cfg.state_dir, &sandbox, &mut s).await;
 
     for ep in selected {
         let src = match &ep.outcome {
@@ -137,7 +157,7 @@ pub async fn build(cfg: &GlobalConfig, only: &[String], force: bool) -> BuildSum
             build_timeout: cfg.limits.build_timeout,
             smoke_timeout: SMOKE_TIMEOUT,
             force,
-            hook: &no_hook,
+            isolation: &sandbox,
         };
         eprintln!(
             "checking /{}/ (Maxima {} on {}) ...",
@@ -173,7 +193,12 @@ pub async fn build(cfg: &GlobalConfig, only: &[String], force: bool) -> BuildSum
     s
 }
 
-async fn probe(binaries: &[std::path::PathBuf], state_dir: &Path, s: &mut BuildSummary) -> Vec<BinaryProbe> {
+async fn probe(
+    binaries: &[std::path::PathBuf],
+    state_dir: &Path,
+    sandbox: &Sandbox,
+    s: &mut BuildSummary,
+) -> Vec<BinaryProbe> {
     let scratch = state_dir.join("probe-userdir");
     let _ = std::fs::remove_dir_all(&scratch);
     if let Err(e) = std::fs::create_dir_all(&scratch) {
@@ -185,7 +210,7 @@ async fn probe(binaries: &[std::path::PathBuf], state_dir: &Path, s: &mut BuildS
         &state_dir.join("probe-cache.json"),
         &scratch,
         PROBE_TIMEOUT,
-        &no_hook,
+        sandbox,
     )
     .await;
     for b in &probes {

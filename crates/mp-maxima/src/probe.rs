@@ -8,7 +8,8 @@
 //!
 //! Results are cached per binary, keyed by its path, mtime and size.
 
-use crate::process::{CommandHook, run_with_input, tail};
+use crate::process::{Confine, run_with_input, tail};
+use mp_sandbox::{Isolation, Profile};
 use crate::MaximaVersion;
 use mp_config::Lisp;
 use serde::{Deserialize, Serialize};
@@ -50,13 +51,20 @@ pub fn binary_identity(binary: &Path) -> std::io::Result<String> {
 }
 
 /// Probes one binary. `scratch_dir` is an empty directory used as
-/// `MAXIMA_USERDIR`, so that a user's `maxima-init.mac` cannot interfere.
+/// `MAXIMA_USERDIR` (so that a user's `maxima-init.mac` cannot interfere)
+/// and as the only writable directory of the confined probes.
 pub async fn probe_binary(
     binary: &Path,
     scratch_dir: &Path,
     timeout: Duration,
-    hook: CommandHook<'_>,
+    isolation: &dyn Isolation,
 ) -> BinaryProbe {
+    let confine = Confine {
+        isolation,
+        profile: Profile::Probe,
+        writable: vec![scratch_dir.to_path_buf()],
+    };
+    let hook = &confine;
     let mut result = BinaryProbe {
         binary: binary.to_path_buf(),
         ..BinaryProbe::default()
@@ -70,7 +78,9 @@ pub async fn probe_binary(
     }
 
     let mut cmd = Command::new(binary);
-    cmd.arg("--list-avail").env("MAXIMA_USERDIR", scratch_dir);
+    cmd.arg("--list-avail")
+        .env("MAXIMA_USERDIR", scratch_dir)
+        .current_dir(scratch_dir);
     let installs = match run_with_input(cmd, "", timeout, hook).await {
         Ok(out) if !out.timed_out => parse_list_avail(&out.output),
         Ok(_) => {
@@ -123,7 +133,7 @@ async fn probe_install(
     lisp: Lisp,
     scratch_dir: &Path,
     timeout: Duration,
-    hook: CommandHook<'_>,
+    hook: &Confine<'_>,
 ) -> Result<Probe, String> {
     let what = format!("{} (version {version}, lisp {lisp})", binary.display());
     let mut script = PROBE_SCRIPT.to_string();
@@ -136,7 +146,8 @@ async fn probe_install(
         .arg(format!("--lisp={}", lisp.maxima_name()))
         .arg("--very-quiet")
         .arg(format!("--batch-string={script}"))
-        .env("MAXIMA_USERDIR", scratch_dir);
+        .env("MAXIMA_USERDIR", scratch_dir)
+        .current_dir(scratch_dir);
     let out = run_with_input(cmd, "", timeout, hook)
         .await
         .map_err(|e| format!("cannot run {what}: {e}"))?;
@@ -242,7 +253,7 @@ pub async fn probe_all(
     cache_path: &Path,
     scratch_dir: &Path,
     timeout: Duration,
-    hook: CommandHook<'_>,
+    isolation: &dyn Isolation,
 ) -> Vec<BinaryProbe> {
     let mut cache = ProbeCache::load(cache_path);
     let mut out = Vec::new();
@@ -252,7 +263,7 @@ pub async fn probe_all(
             out.push(hit.clone());
             continue;
         }
-        let p = probe_binary(b, scratch_dir, timeout, hook).await;
+        let p = probe_binary(b, scratch_dir, timeout, isolation).await;
         cache.put(p.clone());
         changed = true;
         out.push(p);
@@ -306,8 +317,7 @@ esac
         )
         .unwrap();
         std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let hook = |_: &mut Command| {};
-        let p = probe_binary(&bin, d.path(), Duration::from_secs(10), &hook).await;
+        let p = probe_binary(&bin, d.path(), Duration::from_secs(10), &mp_sandbox::NoIsolation).await;
         assert_eq!(p.probes.len(), 1);
         assert_eq!(p.probes[0].lisp, Lisp::Sbcl);
         assert_eq!(p.probes[0].lisp_version, "2.4.2");

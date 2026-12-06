@@ -5,10 +5,12 @@
 //!   endpoints and fingerprint their sources, without starting anything.
 //! * `build`: probe the Maxima binaries and build (or confirm) each
 //!   endpoint's image.
+//! * `sandbox-check`: report the active isolation layers and verify them.
 //!
 //! Exit code 0 means no errors were found.
 
 mod build;
+mod sandbox_check;
 
 use clap::{Parser, Subcommand};
 use mp_config::{
@@ -33,6 +35,12 @@ struct Cli {
 enum Command {
     /// Validate the configuration and the endpoint directories.
     Check {
+        /// Print the report as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show the active isolation layers and verify them from inside.
+    SandboxCheck {
         /// Print the report as JSON.
         #[arg(long)]
         json: bool,
@@ -82,23 +90,27 @@ fn main() -> ExitCode {
         .init();
     match cli.command {
         Command::Check { json } => check(&cli.config, json),
+        Command::SandboxCheck { json } => {
+            let Some(cfg) = load_config(&cli.config) else {
+                return ExitCode::FAILURE;
+            };
+            let summary = runtime().block_on(sandbox_check::sandbox_check(&cfg));
+            if json {
+                println!("{}", serde_json::to_string_pretty(&summary).expect("summary serialises"));
+            } else {
+                sandbox_check::print_text(&summary);
+            }
+            if summary.failed() { ExitCode::FAILURE } else { ExitCode::SUCCESS }
+        }
         Command::Build {
             endpoints,
             force,
             json,
         } => {
-            let cfg = match GlobalConfig::load(&cli.config) {
-                Ok(c) => c,
-                Err(e) => {
-                    eprintln!("error: {e}");
-                    return ExitCode::FAILURE;
-                }
+            let Some(cfg) = load_config(&cli.config) else {
+                return ExitCode::FAILURE;
             };
-            let rt = tokio::runtime::Builder::new_multi_thread()
-                .enable_all()
-                .build()
-                .expect("tokio runtime");
-            let summary = rt.block_on(build::build(&cfg, &endpoints, force));
+            let summary = runtime().block_on(build::build(&cfg, &endpoints, force));
             if json {
                 println!("{}", serde_json::to_string_pretty(&summary).expect("summary serialises"));
             } else {
@@ -107,6 +119,19 @@ fn main() -> ExitCode {
             if summary.failed() { ExitCode::FAILURE } else { ExitCode::SUCCESS }
         }
     }
+}
+
+fn load_config(path: &std::path::Path) -> Option<GlobalConfig> {
+    GlobalConfig::load(path)
+        .inspect_err(|e| eprintln!("error: {e}"))
+        .ok()
+}
+
+fn runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime")
 }
 
 fn check(config_path: &std::path::Path, json: bool) -> ExitCode {

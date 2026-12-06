@@ -331,6 +331,7 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "mp-config",
+ "mp-sandbox",
  "serde",
  "serde_json",
  "stack_maxima_parser",
@@ -347,6 +348,15 @@ version = "0.1.0"
 [[package]]
 name = "mp-sandbox"
 version = "0.1.0"
+dependencies = [
+ "libc",
+ "mp-config",
+ "serde",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tracing",
+]
 
 [[package]]
 name = "mp-server"
@@ -355,6 +365,7 @@ dependencies = [
  "clap",
  "mp-config",
  "mp-maxima",
+ "mp-sandbox",
  "serde",
  "serde_json",
  "tokio",

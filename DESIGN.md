@@ -214,29 +214,72 @@ Rewritten:
 
 ## 9. Isolation (Q4, Q20, Q21)
 
-All layers are on by default and each can be toggled (e.g. for unprivileged
-Docker). The status page and log report which layers are actually active.
+Implemented in `mp-sandbox`. Each layer can be toggled in `[isolation]`.
+**An enabled layer that cannot be applied makes startup fail**, naming the
+setting to turn off. The one exception is cgroups, which degrade to a warning
+and no hard memory cap (Q21). `maximapool sandbox-check` lists the active
+layers and proves each one from inside (§13).
 
-- A dedicated uid per live worker from a configured range (default
-  61000-61999). Cleanup kills everything owned by that uid. Uids are handed out
-  in rotation (a FIFO free queue, not lowest-free-first), so the same uid does
-  not reappear in logs too soon. A uid whose cleanup failed is quarantined
-  rather than reused.
-- Namespaces:
-  - mount: read-only system view plus a writable private temp dir.
-  - pid, ipc and uts.
-  - net: empty, so there is no network.
-- seccomp deny-list (`ptrace`, `mount`, `bpf`, `keyctl`, …). `execve` stays
-  allowed for gnuplot.
-- `no_new_privs`.
-- rlimits: `NPROC`, `FSIZE`, `NOFILE` and `CPU`. No `RLIMIT_AS`, because SBCL
-  reserves a large dynamic space.
-- One cgroup v2 child per worker: `memory.max` (default 1 GiB) and `pids.max`.
-  An OOM is detected via `memory.events` and reported as 500 "memory limit".
-  This needs a delegated subtree (`Delegate=yes`). Without one: a warning and no
-  hard memory cap.
-- The server starts as root or with `CAP_SETUID/SETGID/SYS_ADMIN/KILL`. All other
-  capabilities are dropped.
+Every confined process gets a lease (`Confinement`). Dropping it kills
+whatever is left, removes the cgroup, gives the writable directories back to
+the server uid, and releases the worker uid. Commands are confined through
+`Isolation::confine(cmd, profile, writable_dirs)`, and the first writable
+directory becomes `HOME` and `TMPDIR`. Probes, image builds and smoke tests
+already run this way.
+
+Layers, applied between fork and exec in this order:
+1. **cgroup**: the child writes itself into its worker cgroup's
+   `cgroup.procs`. The descriptor is opened by the parent.
+2. **Namespaces** (`unshare`): mount, ipc, uts (hostname `maxima`), net
+   (empty, so no network) and pid. For pid, the child forks once more. The
+   intermediate process drops to the worker uid, closes every descriptor and
+   relays the grandchild's exit status. The grandchild is pid 1 of the
+   namespace, so leftovers die with it.
+3. **Mounts**: `/` becomes recursively private, then read-only and nosuid
+   (`mount_setattr`, Linux ≥ 5.12). The writable directories are bind mounts
+   that stay read-write. With a pid namespace there is a fresh `/proc`. The
+   working directory is re-entered so it refers to the new mounts.
+4. **Uid/gid**: a worker uid (gid = uid, no supplementary groups) from the
+   range. Uids are handed out in rotation (default 61000-61999, a FIFO free
+   queue rather than lowest-free-first), so the same uid does not reappear in
+   logs too soon. The writable directories are chowned to the worker for the
+   lease and back afterwards. Cleanup kills everything owned by the uid, via a
+   forked helper that becomes the uid and calls `kill(-1, SIGKILL)`. A uid
+   whose processes cannot be confirmed gone is quarantined, not reused.
+5. **rlimits**: `NOFILE`, `FSIZE`, `CPU`, `CORE`=0, and `NPROC` (only with
+   separate uids, where it counts just that worker). No `RLIMIT_AS`, because
+   SBCL reserves a large dynamic space.
+6. **no_new_privs**, then **seccomp** last. It is a deny-list returning
+   `EPERM`: ptrace, process_vm_*, mount family and new mount API, unshare,
+   setns, bpf, keyrings, kexec, modules, perf, userfaultfd, handles, swap,
+   reboot, acct, quotactl, syslog, fanotify, io_uring, vhangup, and on x86_64
+   iopl/ioperm/modify_ldt/uselib and the x32 ABI. `clone` with namespace flags
+   is denied. `clone3` returns `ENOSYS`, so libc falls back to `clone`.
+   `execve` (gnuplot) and `personality` (GCL re-executes itself) stay allowed.
+   A foreign architecture is killed. seccomp requires no_new_privs.
+
+cgroup v2 layout, below the server's delegated cgroup (`Delegate=yes`):
+`supervisor/` holds the server, `workers/w-<n>/` holds one worker each with
+`memory.max`, `memory.swap.max`=0, `memory.oom.group`=1 and `pids.max`. Killing
+writes `cgroup.kill`. An OOM is read from `memory.events`. Only the server
+process moves into `supervisor/`. If anything else shares the cgroup (e.g. a
+login session under plain `sudo`), cgroups are refused with an explanation;
+use `systemd-run --scope -p Delegate=yes` for manual runs.
+
+Limits per profile:
+
+| | memory.max | pids.max | NOFILE | FSIZE | CPU |
+|---|---|---|---|---|---|
+| Worker (pool, smoke test) | `worker_memory_max` | `worker_pids_max` | 256 | 256 MiB | `max_request_timeout` + 60 s |
+| Probe | `worker_memory_max` | `worker_pids_max` | 256 | 64 MiB | 120 s |
+| Build | max(4 × worker, 2 GiB) | max(worker, 256) | 1024 | 4 GiB | `build_timeout` + 60 s |
+
+The server needs `CAP_SETUID`, `CAP_SETGID`, `CAP_CHOWN`, `CAP_KILL`,
+`CAP_DAC_OVERRIDE` and `CAP_FOWNER` for separate uids, and `CAP_SYS_ADMIN`
+for namespaces. In practice it runs as root; dropping the other capabilities
+is part of milestone 5. Worker uids must be able to traverse to `state_dir`,
+`tmp_dir` and the endpoint directories (o+x on every ancestor), which `build`
+and `sandbox-check` verify.
 
 ## 10. Pool controller (Q5, Q22, Q28, Q29, Q30)
 
@@ -297,6 +340,13 @@ stack_util_maximapool_rust/
 
 - Controller unit tests use a fake `Spawner` under simulated time (deterministic).
 - Integration tests in CI (Docker) run against real Maxima on SBCL, GCL and CLISP.
+- Sandbox conformance (`mp_sandbox::conformance`) checks each active layer from
+  inside: uid/gid and ownership hand-back, read-only mounts with a writable
+  directory and working `/dev/null`, namespace identities (pid 1, hostname,
+  only `lo`), `Seccomp: 2`, `NoNewPrivs: 1`, rlimit values, a file-size limit
+  that is enforced, the cgroup path, an OOM kill that is noticed, and `kill()`
+  reaching background processes. The same checks run in the test suite, in
+  `maximapool sandbox-check`, and later against the SBCL fork spawner.
 - Protocol compatibility: run STACK's `connector.server.class.php` response
   parsing against our responses.
 

@@ -1,9 +1,18 @@
 [package]
 name = "mp-sandbox"
-description = "MaximaPool: Worker isolation layers (milestone 3)."
+description = "MaximaPool: isolation of Maxima processes (uids, namespaces, seccomp, rlimits, cgroups)."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+mp-config.workspace = true
+libc.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+tokio.workspace = true
+serde.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

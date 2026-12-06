@@ -9,8 +9,8 @@
 //! * [`rewrite`]: turning a user-supplied `maximalocal.mac` into ours.
 //! * [`image`]: building and smoke-testing a saved Lisp image.
 //!
-//! Isolation (milestone 3) is applied to the commands started here through
-//! the [`process::CommandHook`] passed in by the caller.
+//! Every process started here is confined through an
+//! [`mp_sandbox::Isolation`] supplied by the caller.
 
 pub mod image;
 pub mod probe;
