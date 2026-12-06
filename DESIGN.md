@@ -1,6 +1,6 @@
 # MaximaPool (Rust) — Design
 
-Status: milestones 1–7 implemented and verified (§15); milestone 8, the SBCL fork spawner (§12), implemented and verified without privileges, root verification pending. Licence: GPL-3.0-or-later (all crates, SPDX headers).
+Status: milestones 1–7 implemented and verified (§15); milestone 8, the SBCL fork spawner (§12), implemented and verified. Licence: GPL-3.0-or-later (all crates, SPDX headers).
 
 A process pool of pre-started, sandboxed Maxima processes serving STACK's server
 connector protocol. Successor to `stack_util_maximapool` (Java) with automated
@@ -511,6 +511,12 @@ Found while building it:
 - **The forked child must be a single thread.** SBCL runs a finalizer thread, and `sb-posix:fork` restarts it on both sides of a fork. `unshare`, `seccomp` and `no_new_privs` act on the calling thread only, so that thread stayed in the host's namespaces without the filter. The conformance checks could not see this, because they `exec` a shell, which ends every other thread. The child now stops the finalizer thread, waits until the kernel lists one thread, runs its plan, checks again, and starts the thread afterwards, so the new thread inherits the sandbox (step `SingleThread` reports a failure). The fork into a new pid namespace is a plain `fork(2)`, because a thread cannot be started across that boundary: the intermediate process used to die on it, which left workers parented to pid 1. The mother lowers its capabilities with the thread stopped, for the same reason. The real-Maxima test checks that every thread of a forked worker has the filter, and fails without this fix.
 - **A small GC nursery in the mother.** SBCL collects every ~50 MB by default, so even small per-request allocations would spread over fresh pages. The mother collects every 2 MB; a child restores the image's value before it becomes a worker.
 - **Measured** (real Maxima 5.49 on SBCL 2.6, no isolation, a pool of 3): 4.7 ms per startup instead of 28 ms; 0.7 MB private memory per worker instead of 13 MB; the mother about 54 MB resident.
+- **Verified as root** (`sandbox-test/fork-check.sh`, 2026-12-06), under the packaged unit:
+  - all 14 conformance checks pass through the mother, in the unit's own environment;
+  - every thread of every worker, the finalizer threads included, has seccomp, no_new_privs and the worker's namespaces;
+  - the mother holds exactly `CAP_SETUID`, `CAP_SETGID` and `CAP_SYS_ADMIN`, and the intermediate process stays the workers' parent;
+  - GCL and CLISP endpoints fall back to exec; a timeout gives 416 and leaves no zombies; the stop is clean;
+  - a forked worker uses about 8 MB PSS and 0.7–1.7 MB private memory.
 - **Open:** the mother's own memory is not yet counted in the pool's budget; the workers' PSS includes their share of it.
 
 ## 13. Workspace layout and testing (Q38)
