@@ -23,8 +23,7 @@
 //! # An evaluation request, step by step
 //!
 //! **1. Routing.** The router of [`router`] sends `POST /<name>` and
-//! `POST /<name>/` to the evaluation handler. Request bodies are limited to
-//! 16 MiB. The endpoint is looked up in the endpoint table of
+//! `POST /<name>/` to the evaluation handler. The endpoint is looked up in the endpoint table of
 //! [`crate::app::App`]; an unknown name gets `404`. The table changes only on
 //! reload, so a request that found its endpoint keeps the information it read
 //! even if a reload happens while it runs.
@@ -37,7 +36,11 @@
 //! needs that challenge to choose Basic, so with authentication each STACK
 //! request costs one extra `401` round trip (counted as `unauthorized`).
 //!
-//! **3. Reading the form.** The body is parsed as
+//! **3. Reading the form.** Only now is the body read, and at most
+//! `limits.max_request_body` (2 MiB by default) of it: a larger body gets
+//! `413` without being read further. Real STACK requests stay well below
+//! that, so a larger one is more likely an attempt to tie up the server. The
+//! limit is read for every request, so a reload changes it at once. The body is parsed as
 //! `application/x-www-form-urlencoded` whatever its `Content-Type`; fields in
 //! the query string count too, and the first occurrence of a field wins, the
 //! body before the query:
@@ -115,7 +118,7 @@ use crate::app::{App, EndpointInfo};
 use crate::dumps::Dump;
 use crate::metrics::{EndpointMetrics, Outcome};
 use axum::Router;
-use axum::body::{Body, Bytes};
+use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, Path, RawQuery, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
@@ -142,10 +145,10 @@ fn health_input() -> String {
     )
 }
 
-/// The HTTP routes, served by `axum` on the listening socket. The body
-/// limit is taken from the request settings when the router is built.
+/// The HTTP routes, served by `axum` on the listening socket. The
+/// evaluation handler enforces the body limit itself, from the current
+/// request settings, so that a reload can change it.
 pub fn router<S: Spawner>(app: Arc<App<S>>) -> Router {
-    let limit = app.request_settings().max_body;
     Router::new()
         .route("/", get(overview::<S>))
         .route("/healthz", get(|| async { text(StatusCode::OK, "ok\n") }))
@@ -153,7 +156,7 @@ pub fn router<S: Spawner>(app: Arc<App<S>>) -> Router {
         .route("/metrics", get(metrics::<S>))
         .route("/{name}", get(endpoint_get::<S>).post(evaluate::<S>))
         .route("/{name}/", get(endpoint_get::<S>).post(evaluate::<S>))
-        .layer(DefaultBodyLimit::max(limit))
+        .layer(DefaultBodyLimit::disable())
         .with_state(app)
 }
 
@@ -227,7 +230,7 @@ async fn evaluate<S: Spawner>(
     Path(name): Path<String>,
     RawQuery(query): RawQuery,
     headers: HeaderMap,
-    body: Bytes,
+    body: Body,
 ) -> Response {
     let Some(info) = app.endpoint(&name) else {
         return not_found();
@@ -237,6 +240,24 @@ async fn evaluate<S: Spawner>(
         m.count(Outcome::Unauthorized);
         return r;
     }
+    // Read only after authorisation, and never more than the limit.
+    let limit = app.request_settings().max_body;
+    let body = match axum::body::to_bytes(body, limit).await {
+        Ok(b) => b,
+        Err(_) => {
+            m.count(Outcome::BadRequest);
+            tracing::info!(
+                endpoint = %name,
+                status = 413,
+                limit,
+                "request body larger than limits.max_request_body"
+            );
+            return text(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                format!("413 - request body larger than {limit} bytes (limits.max_request_body)\n"),
+            );
+        }
+    };
     let f = form(&body, query.as_deref());
     let Some(input) = f.get("input").filter(|i| !i.trim().is_empty()) else {
         m.count(Outcome::BadRequest);

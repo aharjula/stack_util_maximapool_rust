@@ -128,7 +128,7 @@ pub struct RequestSettings {
     pub default_timeout: Duration,
     /// Suggested `Retry-After` for 503 responses.
     pub retry_after: Duration,
-    /// Maximum request body.
+    /// The largest request body (`limits.max_request_body`).
     pub max_body: usize,
 }
 
@@ -138,7 +138,7 @@ impl RequestSettings {
         RequestSettings {
             default_timeout: cfg.limits.default_request_timeout,
             retry_after: Duration::from_secs(10),
-            max_body: 16 << 20,
+            max_body: usize::try_from(cfg.limits.max_request_body.0).unwrap_or(usize::MAX),
         }
     }
 }
@@ -183,11 +183,9 @@ impl<S: Spawner> App<S> {
         self.requests.read().expect("settings lock").clone()
     }
 
-    /// Applies reloaded settings (`max_body` stays: the router has it).
+    /// Applies reloaded settings; requests that start afterwards use them.
     pub fn set_request_settings(&self, new: RequestSettings) {
-        let mut r = self.requests.write().expect("settings lock");
-        let max_body = r.max_body;
-        *r = RequestSettings { max_body, ..new };
+        *self.requests.write().expect("settings lock") = new;
     }
 
     /// The debug dumper, if `[debug]` enables dumps.

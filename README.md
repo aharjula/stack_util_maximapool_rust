@@ -39,6 +39,9 @@ for STACK only, not for the internet:
   endpoint can make it evaluate Maxima code, and use up its capacity.
   Optional HTTP Basic authentication per endpoint, and a firewall, limit
   who that is.
+  Request bodies are limited to 2 MiB (`limits.max_request_body`), about
+  half a megabyte more than the largest STACK request seen; raise it only if
+  your questions really need more.
 - **TLS is optional.** The server can terminate TLS itself, but on a closed
   network plain HTTP or a reverse proxy is the usual setup.
 - **Nothing is logged by default.** Inputs and outputs are never logged,

@@ -467,10 +467,46 @@ async fn pages_health_and_metrics() {
 async fn oversized_bodies_are_refused() {
     let s = setup();
     let big = "x".repeat(2 << 20);
-    let (st, _, _) = call(
+    let (st, _, body) = call(
         &s.router,
         post("/stack", stack_body(&big, "1000", "!ploturl!")),
     )
     .await;
     assert_eq!(st, StatusCode::PAYLOAD_TOO_LARGE);
+    assert!(
+        String::from_utf8_lossy(&body).contains("limits.max_request_body"),
+        "{body:?}"
+    );
+    // Just under the limit is fine.
+    let fits = "x".repeat((1 << 20) - 200);
+    let (st, _, _) = call(
+        &s.router,
+        post("/stack", stack_body(&fits, "1000", "!ploturl!")),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    // A reload that raises the limit applies to the same router at once.
+    s.app.set_request_settings(RequestSettings {
+        max_body: 4 << 20,
+        ..s.app.request_settings()
+    });
+    let (st, _, _) = call(
+        &s.router,
+        post("/stack", stack_body(&big, "1000", "!ploturl!")),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+}
+
+#[test]
+fn the_body_limit_defaults_to_2_mib_and_is_configurable() {
+    let cfg: mp_config::GlobalConfig =
+        mp_config::GlobalConfig::from_toml_str("", std::path::Path::new("/")).unwrap();
+    assert_eq!(RequestSettings::from_config(&cfg).max_body, 2 << 20);
+    let cfg: mp_config::GlobalConfig = mp_config::GlobalConfig::from_toml_str(
+        "[limits]\nmax_request_body = \"10MiB\"\n",
+        std::path::Path::new("/"),
+    )
+    .unwrap();
+    assert_eq!(RequestSettings::from_config(&cfg).max_body, 10 << 20);
 }

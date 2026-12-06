@@ -14,8 +14,8 @@
 //!   `admin_socket`, `admin_group`, the `[[maxima]]` binaries and `gnuplot`;
 //! * `[limits]`: request timeouts (default 3 s, at most 30 s), how long a
 //!   request may wait for a worker (60 s), image build timeout and
-//!   concurrency, per-worker memory (1 GiB) and process limits, and how long
-//!   a ready worker may wait (1 h);
+//!   concurrency, per-worker memory (1 GiB) and process limits, how long
+//!   a ready worker may wait (1 h), and the largest request body (2 MiB);
 //! * `[pool]`: the share of memory for ready workers (half), the default
 //!   floor of ready workers per endpoint (10) and the default spawner. Pool
 //!   sizes and the number of parallel startups are not configured: the
@@ -120,6 +120,10 @@ pub struct LimitsConfig {
     /// Ready processes older than this are retired.
     #[serde(with = "humantime_serde")]
     pub ready_max_age: Duration,
+    /// The largest evaluation request body accepted; larger ones get `413`.
+    /// Real STACK requests stay well below the default of 2 MiB, so anything
+    /// much larger is more likely an attempt to tie up the server.
+    pub max_request_body: ByteSize,
 }
 
 impl Default for LimitsConfig {
@@ -133,6 +137,7 @@ impl Default for LimitsConfig {
             worker_memory_max: ByteSize::gib(1),
             worker_pids_max: 64,
             ready_max_age: Duration::from_secs(3600),
+            max_request_body: ByteSize::mib(2),
         }
     }
 }

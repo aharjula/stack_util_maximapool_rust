@@ -29,6 +29,9 @@ max_concurrent_builds = 2
 worker_memory_max = "1GiB"
 worker_pids_max = 64
 ready_max_age = "1h"
+# The largest request body; larger ones get 413. The largest STACK requests
+# seen are about 1.5 MB; raise it only if yours really are larger.
+max_request_body = "2MiB"
 
 [pool]
 pooled_memory_share = 0.5

@@ -73,7 +73,7 @@ Details settled in M5:
   number, the response is `400`, as in goemaxima.
 - **Per-endpoint limit:** `max_request_timeout` in `endpoint.toml` overrides
   the global cap.
-- **Body limit:** request bodies are limited to 16 MiB.
+- **Body limit:** `limits.max_request_body`, 2 MiB by default (the largest STACK requests seen are about 1.5 MB; much larger is more likely an attack), reloadable. Enforced in the handler after authentication, reading at most the limit; `413` otherwise.
 - **`500` bodies** are generic. Build errors are shown on the status page, never
   to the client.
 - **`503`** carries `Retry-After: 10`.
