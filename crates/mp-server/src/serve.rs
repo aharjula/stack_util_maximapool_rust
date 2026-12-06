@@ -57,6 +57,7 @@ pub fn serve(cfg: GlobalConfig, config_path: &Path) -> ExitCode {
 }
 
 fn setup_and_run(cfg: GlobalConfig, config_path: PathBuf) -> Result<(), String> {
+    crate::notify::init();
     let sandbox = Sandbox::new(SandboxSettings::from_config(&cfg)).map_err(|e| e.to_string())?;
     for w in sandbox.warnings() {
         tracing::warn!("{w}");
@@ -198,11 +199,14 @@ async fn run(
     tokio::spawn(crate::admin::serve(admin, server.clone()));
     let s = server.clone();
     tokio::spawn(async move { s.startup(&Sink::log_only()).await });
+    crate::notify::status("building the endpoint images");
+    crate::notify::ready();
 
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
     tokio::spawn(async move {
         stop_signal().await;
         tracing::info!("stopping: no new connections; in-flight requests may finish");
+        crate::notify::stopping();
         let _ = stop_tx.send(true);
     });
     let mut graceful = stop_rx.clone();

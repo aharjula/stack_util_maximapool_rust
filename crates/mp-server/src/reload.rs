@@ -289,7 +289,34 @@ impl Server {
                 });
             }
         }
-        self.reconcile(&cfg, &[], sink, true).await
+        let ok = self.reconcile(&cfg, &[], sink, true).await;
+        crate::notify::status(&self.summary());
+        ok
+    }
+
+    /// One line on the state of all endpoints, for `systemctl status`.
+    pub fn summary(&self) -> String {
+        let endpoints = self.app.endpoints.read().expect("endpoints lock");
+        let mut failed: Vec<&str> = Vec::new();
+        let (mut ready, mut building) = (0, 0);
+        for (name, info) in endpoints.iter() {
+            if info.error.is_some() {
+                failed.push(name);
+            } else if info.image.is_some() {
+                ready += 1;
+            } else {
+                building += 1;
+            }
+        }
+        failed.sort();
+        let mut s = format!("{ready} endpoint(s) ready");
+        if building > 0 {
+            s += &format!(", {building} building");
+        }
+        if !failed.is_empty() {
+            s += &format!(", {} failed: {}", failed.len(), failed.join(", "));
+        }
+        s
     }
 
     /// Re-reads the configuration and brings `names` (all when empty) up to
@@ -337,6 +364,7 @@ impl Server {
         self.apply_settings(&cfg);
         *self.cfg.lock().expect("config lock") = cfg.clone();
         let result = self.reconcile(&cfg, names, sink, ok).await;
+        crate::notify::status(&self.summary());
         drop(guard);
         result
     }
@@ -543,9 +571,7 @@ impl Server {
         }
 
         // Build, max_concurrent_builds at a time.
-        if let Some(builder) = builder
-            && !to_build.is_empty()
-        {
+        if let Some(builder) = builder.filter(|_| !to_build.is_empty()) {
             let builder = Arc::new(builder);
             let permits = Arc::new(Semaphore::new(cfg.limits.max_concurrent_builds as usize));
             let mut tasks = tokio::task::JoinSet::new();

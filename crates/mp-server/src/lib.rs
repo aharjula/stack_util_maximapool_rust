@@ -15,6 +15,7 @@ pub mod client;
 pub mod dumps;
 pub mod http;
 pub mod metrics;
+pub mod notify;
 pub mod reload;
 pub mod sandbox_check;
 pub mod serve;
