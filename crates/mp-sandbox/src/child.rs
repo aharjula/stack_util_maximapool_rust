@@ -10,9 +10,10 @@
 //!
 //! join the cgroup, unshare the namespaces, fork for the pid namespace, make
 //! mounts private, bind the writable directories, make `/` read-only and the
-//! writable directories writable again, mount `/proc`, enter the working
-//! directory, set the hostname, drop supplementary groups, gid and uid, set
-//! the resource limits, set `no_new_privs`, install the seccomp filter.
+//! writable directories writable again, mount `/proc`, set the hostname,
+//! drop supplementary groups, gid and uid, enter the working directory (as
+//! the worker, since its directory is private to its uid), set the resource
+//! limits, set `no_new_privs`, install the seccomp filter.
 //!
 //! The list has two executors. The exec path runs it here, in the
 //! `pre_exec` hook of the command. That code runs in the child of a
@@ -317,14 +318,15 @@ impl ChildPlan {
                 });
             }
         }
-        if let Some(cwd) = &self.cwd {
-            ops.push(Op::Chdir(cwd.clone()));
-        }
         if let Some(h) = &self.hostname {
             ops.push(Op::SetHostname(h.clone()));
         }
         if let Some((uid, gid)) = self.ids {
             ops.extend([Op::SetGroups, Op::SetGid(gid), Op::SetUid(uid)]);
+        }
+        // As the worker: its directory is private to its uid (mode 0700).
+        if let Some(cwd) = &self.cwd {
+            ops.push(Op::Chdir(cwd.clone()));
         }
         for &(resource, value) in &self.rlimits {
             ops.push(Op::Rlimit(resource, value));
@@ -651,11 +653,11 @@ mod tests {
                 MakeReadOnly,
                 MakeWritable,
                 MountProc,
-                Chdir,
                 SetHostname,
                 SetGroups,
                 SetGid,
                 SetUid,
+                Chdir,
                 SetRlimit,
                 NoNewPrivs,
                 Seccomp

@@ -32,8 +32,10 @@
 //!    fresh `/proc` is mounted, so the worker sees only its own processes.
 //! 4. **User and group ids.** The process runs as a worker uid of its own
 //!    (with the same gid and no supplementary groups), taken from a reserved
-//!    range ([`uids`]). Its directories are handed to that uid for the
-//!    lifetime of the lease and back afterwards. Cleanup kills every process
+//!    range ([`uids`]). Its directories are handed to that uid and made
+//!    private to it (mode 0700) for the lifetime of the lease, and get their
+//!    owner and mode back afterwards. The process enters its working
+//!    directory only after it has become the worker uid. Cleanup kills every process
 //!    of the uid, so the range must belong to nothing else.
 //! 5. **Resource limits**: open files, file size, CPU time, no core dumps, and
 //!    the number of processes, which with separate uids counts only that
@@ -98,6 +100,7 @@ use mp_config::global::IsolationConfig;
 use serde::Serialize;
 use std::ffi::CString;
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -256,12 +259,22 @@ impl Isolation for NoIsolation {
         cwd: &Path,
     ) -> std::io::Result<(Box<dyn Confinement>, ForkPlan)> {
         let pipe = ReportPipe::new()?;
+        let cstr = CString::new(cwd.as_os_str().as_bytes()).map_err(std::io::Error::other)?;
+        let plan = ChildPlan {
+            cwd: Some(cstr),
+            ..ChildPlan::default()
+        };
+        let ops = Ops {
+            ops: plan.ops(),
+            report: None,
+        }
+        .to_lisp(|_| None)?;
         Ok((
             Box::new(Unconfined {
                 report: Some(pipe.read),
             }),
             ForkPlan {
-                ops: "()".into(),
+                ops,
                 fds: vec![pipe.write],
                 env: home_env(writable),
                 cwd: cwd.to_path_buf(),
@@ -665,6 +678,7 @@ impl Sandbox {
             uid: None,
             cgroup: None,
             writable: writable.clone(),
+            modes: Vec::new(),
             report: None,
         };
         if let Some(pool) = &inner.uids {
@@ -674,6 +688,13 @@ impl Sandbox {
             lease.uid = Some(uid);
             for w in &writable {
                 chown_tree(w, uid, uid)?;
+                // Private to the worker: other workers can reach tmp_dir and
+                // could guess the name. The worker enters it only after
+                // dropping to its uid, so the fork spawner's mother needs no
+                // CAP_DAC_OVERRIDE for it.
+                let mode = std::fs::metadata(w)?.permissions().mode() & 0o7777;
+                lease.modes.push(mode);
+                std::fs::set_permissions(w, std::fs::Permissions::from_mode(0o700))?;
             }
         }
         if let Some(m) = &inner.cgroups {
@@ -712,9 +733,11 @@ impl Sandbox {
                     .collect::<std::io::Result<_>>()?,
                 mount_proc: a.pid_namespace,
             });
-            if let Some(cwd) = cwd {
-                plan.cwd = Some(cstr(cwd)?);
-            }
+        }
+        // Entered after the ids are dropped (see ChildPlan::ops), which also
+        // makes the cwd refer to the new mounts.
+        if let Some(cwd) = cwd {
+            plan.cwd = Some(cstr(cwd)?);
         }
         plan.ids = lease.uid.map(|u| (u, u));
         if a.rlimits {
@@ -739,6 +762,9 @@ struct Lease {
     uid: Option<u32>,
     cgroup: Option<WorkerCgroup>,
     writable: Vec<PathBuf>,
+    /// The writable directories' modes before the lease made them private,
+    /// restored when it ends.
+    modes: Vec<u32>,
     /// Read end of the child's report pipe (one descriptor per confinement).
     report: Option<std::os::fd::OwnedFd>,
 }
@@ -799,9 +825,12 @@ impl Drop for Lease {
                 std::thread::sleep(Duration::from_millis(10));
             }
             let (su, sg) = self.sandbox.server_ids;
-            for w in &self.writable {
+            for (i, w) in self.writable.iter().enumerate() {
                 if let Err(e) = chown_tree(w, su, sg) {
                     tracing::warn!("cannot take back {}: {e}", w.display());
+                }
+                if let Some(&mode) = self.modes.get(i) {
+                    let _ = std::fs::set_permissions(w, std::fs::Permissions::from_mode(mode));
                 }
             }
             if let Some(pool) = &self.sandbox.uids {
@@ -844,7 +873,6 @@ fn chown_tree(p: &Path, uid: u32, gid: u32) -> std::io::Result<()> {
 /// Directories in `path`'s ancestry that other users cannot traverse, which
 /// would stop worker uids from reaching their directories.
 pub fn untraversable_ancestors(path: &Path) -> Vec<PathBuf> {
-    use std::os::unix::fs::PermissionsExt;
     let Ok(abs) = std::path::absolute(path) else {
         return Vec::new();
     };

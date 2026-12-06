@@ -8,8 +8,9 @@
 //!   `<tmp_dir>/<endpoint>-<server pid>-<n>/` with `work/` (the
 //!   `maxima_tempdir` STACK writes temporary files to) and `output/` (where
 //!   STACK's plot functions put their files). The sandbox hands the directory
-//!   to the worker's user id for the lifetime of the worker; it is the only
-//!   place the worker can write.
+//!   to the worker's user id, private to it (mode 0700), for the lifetime of
+//!   the worker; it is the only place the worker can write, and no other
+//!   worker can look into it.
 //! * **Process.** By default the image is executed with its manifest's
 //!   command line, a clean environment (`PATH`, `LANG` and the image's own
 //!   variables) and the directory as working directory, confined through

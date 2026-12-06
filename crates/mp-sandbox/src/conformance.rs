@@ -6,6 +6,8 @@
 //!
 //! * it runs as the worker uid and gid, with no supplementary groups, and its
 //!   directory is handed back to the server afterwards;
+//! * its directory is private (mode 0700): another worker running at the
+//!   same time can neither list it nor read a file in it;
 //! * it cannot write outside its own directory, not even to a world-writable
 //!   one, while its directory, its working directory and `/dev/null` work;
 //! * it is pid 1 of its own pid namespace; its IPC, UTS and network
@@ -183,6 +185,72 @@ impl Ctx<'_> {
     }
 }
 
+async fn private_dirs(ctx: &mut Ctx<'_>, worker: &Profile) -> Outcome {
+    use std::os::unix::fs::PermissionsExt;
+    let a_dir = ctx.fresh_dir("private-a");
+    let mode = |p: &Path| {
+        std::fs::metadata(p)
+            .map(|m| m.permissions().mode() & 0o7777)
+            .unwrap_or(0)
+    };
+    let before = mode(&a_dir);
+    let vars = vec![("W".to_string(), a_dir.to_string_lossy().into_owned())];
+    let mut a = match ctx
+        .launcher
+        .launch(
+            worker,
+            "echo secret > \"$W/answer\" && echo ready; sleep 30",
+            &a_dir,
+            &vars,
+        )
+        .await
+    {
+        Ok(a) => a,
+        Err(e) => return Outcome::Fail(format!("worker A: {e}")),
+    };
+    let mut line = String::new();
+    let ready = tokio::time::timeout(
+        Duration::from_secs(30),
+        BufReader::new(&mut a.stdout).read_line(&mut line),
+    )
+    .await;
+    if !matches!(ready, Ok(Ok(_))) || line.trim() != "ready" {
+        return Outcome::Fail(format!("worker A did not get ready: {line:?}"));
+    }
+    let during = mode(&a_dir);
+    let script = "stat -c '%a %u' \"$W\"; \
+                  ls \"$OTHER\" >/dev/null 2>&1 && echo LISTED; \
+                  cat \"$OTHER/answer\" 2>/dev/null; echo end";
+    let b = ctx
+        .sh("private-b", script, worker, &[("OTHER", &a_dir)])
+        .await;
+    a.guard.kill();
+    drop(a);
+    let after = mode(&a_dir);
+    match b {
+        Ok(run) => {
+            let uid = run.guard.uid().unwrap_or(u32::MAX);
+            let own = run.stdout.lines().next().unwrap_or("").to_string();
+            pass_if(
+                run.success
+                    && own == format!("700 {uid}")
+                    && during == 0o700
+                    && after == before
+                    && !run.stdout.contains("LISTED")
+                    && !run.stdout.contains("secret"),
+                || {
+                    format!(
+                        "own directory {own:?} (expected \"700 {uid}\"), A's mode during {during:o}, \
+                         after {after:o} (was {before:o}); B saw: {:?} {}",
+                        run.stdout, run.stderr
+                    )
+                },
+            )
+        }
+        Err(e) => Outcome::Fail(format!("worker B: {e}")),
+    }
+}
+
 fn own_ns(kind: &str) -> String {
     std::fs::read_link(format!("/proc/self/ns/{kind}"))
         .map(|p| p.display().to_string())
@@ -252,6 +320,20 @@ pub async fn run_with(sandbox: &Sandbox, launcher: &dyn Launcher, scratch: &Path
                 .stderr
                 .clone()),
             Err(e) => Outcome::Fail(e),
+        }
+    );
+
+    // Workers cannot see into each other's directories: worker A writes a
+    // file and stays running while worker B tries to list A's directory
+    // and read the file. Each directory is private (0700) to its worker
+    // during the lease, and gets its mode back afterwards.
+    check!(
+        r,
+        "private_dirs",
+        if !a.separate_uids {
+            skipped("separate_uids")
+        } else {
+            private_dirs(&mut ctx, &worker).await
         }
     );
 

@@ -287,8 +287,8 @@ had buffered must not reach the worker."
                 (sb-alien:int (let ((e (getf request :stderr)))
                                 (if e (aref fds e) 1)))
                 (sb-alien:int 2))
-          (setf *step* 9)                 ; Step::Chdir
-          (check (libc "chdir" sb-alien:int (sb-alien:c-string (getf request :cwd))))
+          ;; The plan enters the working directory after dropping to the
+          ;; worker's uid: the directory is private to that uid.
           (dolist (op (getf request :ops))
             (run-op op fds))
           ;; Nothing may have started a thread before the plan was done.

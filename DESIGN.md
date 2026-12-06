@@ -330,7 +330,13 @@ Layers, applied between fork and exec in this order:
    range. Uids are handed out in rotation (default 1900000000-1900000999, a FIFO free
    queue rather than lowest-free-first), so the same uid does not reappear in
    logs too soon. The writable directories are chowned to the worker for the
-   lease and back afterwards. Cleanup kills everything owned by the uid, via a
+   lease and back afterwards; during the lease they are private to it (mode
+   0700, the previous mode restored after), so a worker cannot read another
+   worker's files even though `tmp_dir` is traversable and the names are
+   predictable. The child enters its working directory only after dropping
+   to the worker uid, which is why the fork spawner's mother needs no
+   `CAP_DAC_OVERRIDE`. The `private_dirs` check proves it with two workers
+   running at once. Cleanup kills everything owned by the uid, via a
    forked helper that becomes the uid and calls `kill(-1, SIGKILL)`. A uid
    whose processes cannot be confirmed gone is quarantined, not reused.
    Zombies are not counted, since they run nothing. Quarantined uids are
