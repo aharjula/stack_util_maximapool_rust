@@ -29,7 +29,9 @@ Delegate=yes
 TasksMax=infinity
 LimitNOFILE=65536
 
-User=root
+# Runs as root, the default. Do not add User=root: together with
+# NoNewPrivileges=yes it makes systemd drop CAP_SETUID before the server
+# starts (seen with systemd 259).
 # What the isolation layers need: worker uids (SETUID, SETGID, CHOWN, KILL,
 # DAC_OVERRIDE, FOWNER) and namespaces (SYS_ADMIN). The server drops the
 # ones its active layers do not use. Add CAP_NET_BIND_SERVICE to listen on a
