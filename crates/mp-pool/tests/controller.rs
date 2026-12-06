@@ -19,6 +19,8 @@ struct FakeState {
     cores: f64,
     base: Duration,
     slow: Mutex<f64>,
+    /// The next this many startups take three times as long.
+    spikes: Mutex<u32>,
     worker_mem: u64,
     live: AtomicU64,
     starting: AtomicU32,
@@ -37,6 +39,7 @@ impl Fake {
             cores: f64::from(cores),
             base,
             slow: Mutex::new(1.0),
+            spikes: Mutex::new(0),
             worker_mem,
             live: AtomicU64::new(0),
             starting: AtomicU32::new(0),
@@ -92,7 +95,16 @@ impl Spawner for Fake {
         // Let the other startups of the same batch register first.
         tokio::task::yield_now().await;
         let concurrent = f64::from(s.starting.load(Ordering::SeqCst));
-        let factor = *s.slow.lock().unwrap() * (concurrent / s.cores).max(1.0);
+        let mut factor = *s.slow.lock().unwrap() * (concurrent / s.cores).max(1.0);
+        let spike = {
+            let mut n = s.spikes.lock().unwrap();
+            let hit = *n > 0;
+            *n = n.saturating_sub(1);
+            hit
+        };
+        if spike {
+            factor *= 3.0;
+        }
         tokio::time::sleep(s.base.mul_f64(factor)).await;
         s.starting.fetch_sub(1, Ordering::SeqCst);
         if s.fail.load(Ordering::SeqCst) {
@@ -338,6 +350,24 @@ async fn aimd_cuts_and_grows_the_parallel_limit() {
     wait(150.0).await;
     let grown = p.status().parallel_limit;
     assert!(grown > lowest, "limit stayed at {grown}");
+    p.shutdown();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_single_slow_startup_does_not_cut_the_limit() {
+    let fake = Fake::new(100, Duration::from_secs(1), 10 * MIB, 1 << 40);
+    let mut s = settings(Calibration::Fixed(8), 6, 10 * MIB);
+    s.ready_max_age = Duration::from_secs(4);
+    let p = pool(&fake, s);
+    p.set_ready("e", "img".into(), None);
+    wait(20.0).await;
+    assert_eq!(p.status().parallel_limit, 8);
+    // Two outliers: enough to lift the EWMA well over +15 %, not sustained.
+    *fake.0.spikes.lock().unwrap() = 2;
+    for _ in 0..12 {
+        wait(5.0).await;
+        assert_eq!(p.status().parallel_limit, 8, "cut on an outlier");
+    }
     p.shutdown();
 }
 

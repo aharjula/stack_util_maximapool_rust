@@ -41,6 +41,9 @@ const JITTER_SECS: f64 = 0.005;
 /// Each calibration batch size is measured this many times.
 const CALIBRATION_ROUNDS: u32 = 3;
 const NEAR_BASELINE: f64 = 1.05;
+/// A cut needs this many slow startups in a row on one endpoint, not just a
+/// high average: one outlier keeps the EWMA up for several samples.
+const SUSTAINED_SLOW: u32 = 3;
 const AIMD_COOLDOWN: Duration = Duration::from_secs(10);
 const AIMD_GROWTH_AFTER: Duration = Duration::from_secs(60);
 const RECENT: Duration = Duration::from_secs(60);
@@ -173,6 +176,8 @@ struct Ep<S: Spawner> {
     startup_ewma: Option<f64>,
     baseline: Option<f64>,
     first_samples: Vec<f64>,
+    /// Consecutive startups slower than the baseline allows.
+    slow_streak: u32,
     last_startup_at: Option<Instant>,
     memory_ewma: Option<f64>,
     failures: u32,
@@ -199,6 +204,7 @@ impl<S: Spawner> Ep<S> {
             startup_ewma: None,
             baseline: None,
             first_samples: Vec::new(),
+            slow_streak: 0,
             last_startup_at: None,
             memory_ewma: None,
             failures: 0,
@@ -218,6 +224,7 @@ impl<S: Spawner> Ep<S> {
         self.startup_ewma = None;
         self.baseline = None;
         self.first_samples.clear();
+        self.slow_streak = 0;
         self.failures = 0;
         self.retry_at = None;
         self.last_error = None;
@@ -233,6 +240,10 @@ impl<S: Spawner> Ep<S> {
             None => secs,
         });
         self.last_startup_at = Some(now);
+        match self.baseline {
+            Some(b) if is_slow(secs, b) => self.slow_streak += 1,
+            _ => self.slow_streak = 0,
+        }
         if self.baseline.is_none() {
             self.first_samples.push(secs);
             if self.first_samples.len() >= BASELINE_SAMPLES {
@@ -1000,15 +1011,19 @@ fn finish_calibration<S: Spawner>(st: &mut State<S>, set: &PoolSettings, limit: 
     }
 }
 
+fn is_slow(secs: f64, baseline: f64) -> bool {
+    secs > baseline * SLOWDOWN && secs - baseline >= JITTER_SECS
+}
+
 fn aimd<S: Spawner>(st: &mut State<S>, now: Instant) {
     if st.last_change.is_some_and(|t| now - t < AIMD_COOLDOWN) {
         return;
     }
-    let recent: Vec<(f64, f64)> = st
+    let recent: Vec<(f64, f64, u32)> = st
         .eps
         .values()
         .filter(|e| e.last_startup_at.is_some_and(|t| now - t <= RECENT))
-        .filter_map(|e| Some((e.startup_ewma?, e.baseline?)))
+        .filter_map(|e| Some((e.startup_ewma?, e.baseline?, e.slow_streak)))
         .collect();
     if recent.is_empty() {
         st.good_since = None;
@@ -1016,7 +1031,7 @@ fn aimd<S: Spawner>(st: &mut State<S>, now: Instant) {
     }
     if recent
         .iter()
-        .any(|(e, b)| *e > b * SLOWDOWN && e - b >= JITTER_SECS)
+        .any(|&(e, b, streak)| is_slow(e, b) && streak >= SUSTAINED_SLOW)
     {
         let cut = (st.limit * 3 / 4).min(st.limit.saturating_sub(1)).max(1);
         if cut != st.limit {
@@ -1026,9 +1041,13 @@ fn aimd<S: Spawner>(st: &mut State<S>, now: Instant) {
             );
             st.limit = cut;
         }
+        // Further cuts need fresh evidence.
+        for e in st.eps.values_mut() {
+            e.slow_streak = 0;
+        }
         st.last_change = Some(now);
         st.good_since = None;
-    } else if recent.iter().all(|(e, b)| *e <= b * NEAR_BASELINE) {
+    } else if recent.iter().all(|&(e, b, _)| e <= b * NEAR_BASELINE) {
         let since = *st.good_since.get_or_insert(now);
         if now - since >= AIMD_GROWTH_AFTER && st.saturated_at.is_some_and(|t| now - t <= RECENT) {
             st.limit += 1;

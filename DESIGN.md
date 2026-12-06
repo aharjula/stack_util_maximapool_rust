@@ -435,7 +435,10 @@ Implementation details (M4, `mp-pool`):
   and calibration is skipped. Afterwards, ready workers more than twice an
   endpoint's allowance are trimmed.
 - **AIMD details:** decisions are at least 10 s apart and use only endpoints
-  that had a startup in the last 60 s. The limit grows only if it was actually
+  that had a startup in the last 60 s. A cut also needs the slowdown to be
+  sustained: the endpoint's last 3 startups must each be slow themselves (same
+  15 % and 5 ms test), because one outlier keeps the EWMA high for several
+  samples. After a cut, that count starts again from zero. The limit grows only if it was actually
   the bottleneck (a spawn was held back) in the last 60 s.
 - **Generations:** `set_building`, `set_ready` and `set_failed` start a new
   generation. Old ready workers are killed, and late startups from an old
