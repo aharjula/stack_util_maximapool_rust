@@ -16,8 +16,12 @@ ML=$(realpath "${2:?path to a maximalocal.mac}")
 IMAGE=${IMAGE:-maximapool:smoke}
 PORT=${PORT:-18090}
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
-WORK=$(mktemp -d)
-trap 'docker rm -f mp-smoke >/dev/null 2>&1; rm -rf "$WORK"' EXIT
+# Staged files are copied into the containers with 'docker cp' rather than
+# bind-mounted: a confined daemon (the docker snap) cannot see most host
+# paths. The stage lives in target/, which the docker CLI can read.
+WORK="$ROOT/target/docker-smoke"
+rm -rf "$WORK"; mkdir -p "$WORK"
+trap 'docker rm -f mp-smoke mp-smoke-check >/dev/null 2>&1; rm -rf "$WORK"' EXIT
 pass=0; fail=0
 ok() { echo "  ok: $*"; pass=$((pass + 1)); }
 bad() { echo "  FAILED: $*"; fail=$((fail + 1)); }
@@ -39,8 +43,12 @@ if [ -z "${SKIP_BUILD:-}" ]; then
   [ $rc = 0 ] || exit 1
 fi
 
-MOUNTS=(-v "$STACK:/etc/maximapool/endpoints/stack/stack:ro"
-        -v "$ML:/etc/maximapool/endpoints/stack/maximalocal.mac:ro")
+# The endpoint: the parts of STACK the server reads, and maximalocal.mac.
+EP="$WORK/endpoints/stack"
+mkdir -p "$EP/stack/stack"
+cp "$STACK/settings.php" "$EP/stack/"
+cp -r "$STACK/stack/maxima" "$EP/stack/stack/"
+cp "$ML" "$EP/maximalocal.mac"
 
 # A configuration for Docker's default privileges.
 docker run --rm --entrypoint cat "$IMAGE" /etc/maximapool/maximapool.toml > "$WORK/reduced.toml"
@@ -55,14 +63,31 @@ net_namespace = false
 cgroups = false
 TOML
 
+# create <name> <config or ""> <docker create args...> -- <command...>
+create() {
+  local name=$1 config=$2; shift 2
+  local opts=()
+  while [ "$1" != "--" ]; do opts+=("$1"); shift; done; shift
+  docker rm -f "$name" >/dev/null 2>&1
+  docker create --name "$name" "${opts[@]}" "$IMAGE" "$@" >/dev/null || return 1
+  docker cp "$WORK/endpoints/." "$name:/etc/maximapool/endpoints/" >/dev/null || return 1
+  if [ -n "$config" ]; then docker cp "$config" "$name:/etc/maximapool/maximapool.toml" >/dev/null || return 1; fi
+}
+
 check_mode() {
-  local name=$1; shift
+  local name=$1 config=$2; shift 2
   echo; echo "== $name"
   echo "-- sandbox-check"
-  docker run --rm "$@" "${MOUNTS[@]}" "$IMAGE" sandbox-check 2>&1 | tail -25
-  if [ "${PIPESTATUS[0]}" -eq 0 ]; then ok "sandbox-check"; else bad "sandbox-check"; fi
+  if create mp-smoke-check "$config" "$@" -- sandbox-check && docker start -a mp-smoke-check 2>&1 | tail -25 \
+     && [ "$(docker inspect -f '{{.State.ExitCode}}' mp-smoke-check)" = 0 ]; then
+    ok "sandbox-check"
+  else
+    bad "sandbox-check"
+  fi
+  docker rm -f mp-smoke-check >/dev/null 2>&1
 
-  docker run -d --name mp-smoke --stop-timeout 70 -p "127.0.0.1:$PORT:8080" "$@" "${MOUNTS[@]}" "$IMAGE" >/dev/null || { bad "start"; return; }
+  create mp-smoke "$config" --stop-timeout 70 -p "127.0.0.1:$PORT:8080" "$@" -- serve && docker start mp-smoke >/dev/null \
+    || { bad "start"; docker logs mp-smoke 2>&1 | tail -20; docker rm -f mp-smoke >/dev/null 2>&1; return; }
   local t=0
   until curl -s "http://127.0.0.1:$PORT/readyz" | grep -q ready; do
     sleep 2; t=$((t + 2))
@@ -96,10 +121,9 @@ check_mode() {
   docker rm mp-smoke >/dev/null
 }
 
-check_mode "all layers: --cap-add SYS_ADMIN --security-opt apparmor=unconfined" \
+check_mode "all layers: --cap-add SYS_ADMIN --security-opt apparmor=unconfined" "" \
   --cap-add SYS_ADMIN --security-opt apparmor=unconfined
-check_mode "Docker's default privileges, namespaces and cgroups off" \
-  -v "$WORK/reduced.toml:/etc/maximapool/maximapool.toml:ro"
+check_mode "Docker's default privileges, namespaces and cgroups off" "$WORK/reduced.toml"
 
 echo; echo "== $pass passed, $fail failed"
 [ "$fail" = 0 ]
