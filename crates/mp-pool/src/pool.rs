@@ -35,6 +35,11 @@ const HEADROOM: f64 = 1.5;
 const EWMA_ALPHA: f64 = 0.3;
 const BASELINE_SAMPLES: usize = 5;
 const SLOWDOWN: f64 = 1.15;
+/// Differences below this are scheduler jitter, not a slowdown; it matters
+/// for images that start in a few tens of milliseconds.
+const JITTER_SECS: f64 = 0.005;
+/// Each calibration batch size is measured this many times.
+const CALIBRATION_ROUNDS: u32 = 3;
 const NEAR_BASELINE: f64 = 1.05;
 const AIMD_COOLDOWN: Duration = Duration::from_secs(10);
 const AIMD_GROWTH_AFTER: Duration = Duration::from_secs(60);
@@ -267,6 +272,8 @@ enum Calib {
         n: u32,
         max: u32,
         outstanding: u32,
+        /// Rounds of the current batch size started so far.
+        round: u32,
         results: Vec<f64>,
         previous: Option<(u32, f64)>,
     },
@@ -869,6 +876,7 @@ fn calibrate<S: Spawner>(
                     n: 2,
                     max,
                     outstanding: 2,
+                    round: 1,
                     results: Vec::new(),
                     previous: None,
                 };
@@ -882,6 +890,7 @@ fn calibrate<S: Spawner>(
             n,
             max,
             outstanding,
+            round,
             results,
             previous,
         } => {
@@ -897,15 +906,32 @@ fn calibrate<S: Spawner>(
             if *outstanding > 0 {
                 return;
             }
-            if results.len() < *n as usize {
+            if results.len() < (*n * *round) as usize {
                 let fallback = previous.map(|p| p.0).unwrap_or(2);
                 finish_calibration(st, set, fallback, "a worker failed to start");
                 return;
             }
-            let m = median(results);
             let (cur_n, max_n) = (*n, *max);
+            if *round < CALIBRATION_ROUNDS {
+                // The same batch size again, for a steadier median.
+                *round += 1;
+                *outstanding = cur_n;
+                let name = endpoint.clone();
+                let fallback = previous.map(|p| p.0).unwrap_or(2);
+                if !start_batch(st, &name, cur_n, launches) {
+                    finish_calibration(st, set, fallback, "not enough memory to measure");
+                }
+                return;
+            }
+            let m = median(results);
+            tracing::debug!(
+                "calibration: {cur_n} parallel startups, median {:.1} ms over {} samples",
+                m * 1000.0,
+                results.len()
+            );
             if let Some((prev_n, prev_m)) = *previous
                 && m >= prev_m * SLOWDOWN
+                && m - prev_m >= JITTER_SECS
             {
                 finish_calibration(st, set, prev_n, "slowdown measured");
                 return;
@@ -918,6 +944,7 @@ fn calibrate<S: Spawner>(
             *previous = Some((cur_n, m));
             *n = cur_n + 2;
             *outstanding = cur_n + 2;
+            *round = 1;
             results.clear();
             if !start_batch(st, &name, cur_n + 2, launches) {
                 finish_calibration(st, set, cur_n, "not enough memory for a larger batch");
@@ -957,7 +984,10 @@ fn aimd<S: Spawner>(st: &mut State<S>, now: Instant) {
         st.good_since = None;
         return;
     }
-    if recent.iter().any(|(e, b)| *e > b * SLOWDOWN) {
+    if recent
+        .iter()
+        .any(|(e, b)| *e > b * SLOWDOWN && e - b >= JITTER_SECS)
+    {
         let cut = (st.limit * 3 / 4).min(st.limit.saturating_sub(1)).max(1);
         if cut != st.limit {
             tracing::info!(
