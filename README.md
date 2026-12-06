@@ -1,0 +1,216 @@
+# MaximaPool
+
+MaximaPool is a Maxima server for [STACK](https://stack-assessment.org/), the
+question type for mathematical assessment in Moodle and other platforms.
+STACK sends every piece of computer-algebra work to Maxima: validating and
+grading a student's answer, rendering a question. MaximaPool answers those
+requests over HTTP. It is a drop-in replacement for the earlier Java
+MaximaPool and for goemaxima, and speaks the same protocol as STACK's
+"server" connection.
+
+What it does:
+
+- **Pre-started processes.** It keeps a pool of Maxima processes ready, each
+  started from a saved image with STACK's Maxima library already loaded. A
+  request costs only its own evaluation, not the seconds it takes to start
+  Maxima and load STACK.
+- **Self-built images.** It builds those images itself, from a copy of the
+  STACK source code and STACK's `maximalocal.mac`, and rebuilds them when
+  either changes.
+- **Several STACK versions at once.** Each endpoint, `/<name>/`, serves one
+  STACK version with the newest Maxima version that STACK supports.
+- **Self-tuning pools.** It sizes the pools itself from the request rates
+  and the memory available. There is no pool size to configure.
+- **One process per request.** Every process serves exactly one request and
+  is then destroyed. Each runs in its own sandbox: its own user id, no
+  network, a read-only file system apart from its own directory, resource
+  limits, a system-call filter and a hard memory limit.
+
+## Intended environment: a closed network
+
+MaximaPool evaluates code derived from student input. The sandbox makes
+that safe for the server it runs on, but the HTTP interface itself is meant
+for STACK only, not for the internet:
+
+- **Keep it on a closed network.** Put it on the same host as Moodle, or on
+  a private network or VLAN that only the Moodle servers can reach. By
+  default it listens on `127.0.0.1:8080` only; listening on another address
+  is a deliberate choice in the configuration.
+- **There are no user accounts or rate limits.** Anyone who can reach an
+  endpoint can make it evaluate Maxima code, and use up its capacity.
+  Optional HTTP Basic authentication per endpoint, and a firewall, limit
+  who that is.
+- **TLS is optional.** The server can terminate TLS itself, but on a closed
+  network plain HTTP or a reverse proxy is the usual setup.
+- **Nothing is logged by default.** Inputs and outputs are never logged,
+  because they contain student answers.
+
+## Requirements
+
+- **Linux 5.12 or newer**, with **cgroup v2** (the unified hierarchy). These
+  meet both:
+  - Debian 13;
+  - Ubuntu 22.04 and newer;
+  - RHEL 9 and its rebuilds.
+
+  RHEL 8 needs `systemd.unified_cgroup_hierarchy=1`.
+- **systemd**, for the recommended installation, or **Docker**.
+- **Root.** The server starts as root, sets up its sandbox, and then keeps
+  only the capabilities the sandbox needs.
+- **Rust 1.85 or newer** to build it. That is Debian 13's packaged `rustc`.
+- **Maxima**, built on a Lisp that can save an image: SBCL, CLISP or GCL.
+  - It must be a version that your STACK version supports; STACK lists them
+    in its `settings.php`.
+  - SBCL is preferred. It starts fastest, and only SBCL images can use the
+    fork spawner, which starts workers several times faster with a fraction
+    of the memory.
+  - Distribution packages are usually built on GCL. For SBCL, build Maxima
+    from source; the Dockerfile's `maxima` stage is a working recipe.
+- **gnuplot**, for plots (`gnuplot-nox` is enough).
+- **Memory:** a waiting worker needs about 15–25 MB, or under 10 MB with
+  the fork spawner. Each worker may use up to 1 GiB while it evaluates.
+
+## Installing with systemd
+
+Build and install the binary, the configuration and the service:
+
+```sh
+cargo build --release --locked -p mp-server
+sudo install -m 0755 target/release/maximapool /usr/local/bin/maximapool
+
+sudo install -d /etc/maximapool/endpoints
+sudo install -m 0644 packaging/maximapool.example.toml /etc/maximapool/maximapool.toml
+sudo install -m 0644 packaging/systemd/maximapool.service /etc/systemd/system/
+sudo install -m 0644 packaging/systemd/maximapool.sysusers /etc/sysusers.d/maximapool.conf
+sudo systemd-sysusers
+sudo systemctl daemon-reload
+```
+
+### Configuring
+
+Edit `/etc/maximapool/maximapool.toml`. Every key is optional, and the
+example file shows the defaults. Usually only these need changing:
+
+```toml
+listen = "127.0.0.1:8080"             # or a private address that Moodle reaches
+admin_group = "maximapool-admin"      # who may run 'maximapool status' and 'reload'
+
+[[maxima]]                            # one entry per Maxima installation
+path = "/opt/maxima-5.49.0/bin/maxima"
+
+[pool]
+spawner = "fork"                      # optional: faster startups for SBCL images
+```
+
+If no `[[maxima]]` entry is given, `maxima` from `PATH` is used, with a
+warning.
+
+### Adding an endpoint
+
+An endpoint is a directory below `/etc/maximapool/endpoints`, served at
+`/<name>/`:
+
+```text
+/etc/maximapool/endpoints/stack-4.9/
+    maximalocal.mac      from the STACK installation (see below)
+    stack/               the qtype_stack directory of that STACK version: a copy or a symlink
+    endpoint.toml        optional: pin a Maxima version or Lisp, set libraries,
+                         authentication, the pool floor, the spawner
+```
+
+`maximalocal.mac` is the file STACK shows on its healthcheck page
+(*Site administration → Plugins → Question types → STACK → Healthcheck*).
+MaximaPool rewrites it for server use: the paths, the Maxima version,
+gnuplot and the per-process directories are its own. The units and other
+settings in the file are kept as STACK generated them.
+
+### Checking and starting
+
+```sh
+sudo maximapool check                                            # configuration, Maxima, endpoints
+sudo systemd-run --scope -p Delegate=yes maximapool sandbox-check  # proves each isolation layer
+sudo systemctl enable --now maximapool
+systemctl status maximapool                                      # Status: "1 endpoint(s) ready"
+maximapool status                                                # pools, rates, memory
+```
+
+The first start builds an image for each endpoint. That takes a minute or
+so per endpoint, and requests queue until it is done.
+
+### Pointing STACK at it
+
+In STACK's settings, set the platform to *Server* and the Maxima server URL
+to the endpoint, for example `http://maximapool.internal:8080/stack-4.9/`.
+STACK's healthcheck page then confirms the connection. Each endpoint's
+status page is at the same URL, opened in a browser.
+
+### After changes
+
+After changing an endpoint or the configuration:
+
+```sh
+sudo systemctl reload maximapool        # or, as a member of admin_group:
+maximapool reload [endpoint...]         # shows the progress
+```
+
+A reload rebuilds only the endpoints whose image would change. A changed
+endpoint stops serving its old image at once, and requests wait for the new
+one. The reload fails, with exit status 1, if any endpoint does not end up
+ready.
+
+## Docker
+
+A Docker image is also available. It is built from
+`packaging/docker/Dockerfile`, includes Maxima built from source for the
+versions and Lisps you choose, and runs the same server:
+
+```sh
+docker build -f packaging/docker/Dockerfile -t maximapool .
+docker run -d --name maximapool --cap-add SYS_ADMIN --security-opt apparmor=unconfined \
+  --stop-timeout 70 -p 127.0.0.1:8080:8080 \
+  -v /srv/maximapool/endpoints:/etc/maximapool/endpoints:ro \
+  -v maximapool-state:/var/lib/maximapool maximapool
+```
+
+Full isolation in a container needs `CAP_SYS_ADMIN` and mounts allowed.
+With Docker's default privileges, the namespace and cgroup layers must be
+turned off, which weakens the sandbox. The systemd installation is the
+better-isolated and better-tested option.
+
+## Further documentation
+
+- [`packaging/README.md`](packaging/README.md): installation in detail.
+  - The systemd unit's hardening, and why some options must stay off.
+  - Docker build options, and which privilege each isolation layer needs.
+  - The smoke test.
+- [`packaging/maximapool.example.toml`](packaging/maximapool.example.toml):
+  every configuration key, with its default.
+- The source documentation, built with `cargo doc --workspace --no-deps --open`.
+  - How a request is processed, step by step: the `mp-server` crate and its
+    `http` module.
+  - How workers are started and sized: `mp-pool`.
+  - How they are isolated: `mp-sandbox`.
+  - How images are built: `mp-maxima`.
+
+## Licence
+
+GPL-3.0-or-later. See the SPDX headers in each source file.
+
+## Acknowledgements
+
+This software was written by Claude, an AI model made by Anthropic, working
+in Claude Code. The model was **Claude Opus 5.5** (`claude-opus-5-5`)
+throughout; every commit in the history carries it as co-author.
+
+Claude's part:
+- It drafted the design by interviewing the maintainer about each
+  decision.
+- It wrote the code, the tests, the packaging and this documentation.
+- It ran the unprivileged tests against real Maxima installations.
+
+The maintainer's part:
+- They made the design decisions and set the requirements.
+- They reviewed the work.
+- They ran the privileged tests, as root, under systemd and Docker.
+
+Those privileged tests found several of the problems fixed along the way.
