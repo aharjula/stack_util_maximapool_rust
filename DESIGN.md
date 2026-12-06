@@ -1,6 +1,6 @@
 # MaximaPool (Rust) — Design
 
-Status: agreed design, pre-implementation. Licence: GPL-3.0-or-later (all crates, SPDX headers).
+Status: milestones 1–6 implemented and verified; milestone 7 (packaging) written, root verification in progress (see §15). Licence: GPL-3.0-or-later (all crates, SPDX headers).
 
 A process pool of pre-started, sandboxed Maxima processes serving STACK's server
 connector protocol. Successor to `stack_util_maximapool` (Java) with automated
@@ -560,3 +560,11 @@ Implementation (M7), in `packaging/` (installation steps in its README):
 6. Admin socket, reload, CLI.
 7. systemd and Docker packaging.
 8. v1.1: SBCL fork spawner.
+
+Open items of milestone 7 (2026-12-06):
+- systemd unit: under the unit, the server starts with exactly its 7 capabilities. But every Maxima probe fails with EPERM during the worker sandbox setup; it works under `systemd-run --scope`.
+  - Suspected cause: `ProtectHostname=yes`, which may block `sethostname`.
+  - `sandbox-test/sandbox-diag.sh` (run with sudo) bisects the hardening settings. Then: fix the unit and re-run `sandbox-test/systemd-check.sh`.
+- The EPERM message does not say which sandbox step failed. Reporting the step from the forked child would make such failures diagnosable.
+- Docker: `packaging/docker/smoke-test.sh` has not passed yet. The image build reached Maxima's configure. GCL is now opt-in. The test now copies files in with `docker cp`, since the snap's dockerd cannot see `/opt`.
+- Not yet verified for real: the PID 1 init, the container cgroup remount, and the Docker flags table in `packaging/README.md`.
