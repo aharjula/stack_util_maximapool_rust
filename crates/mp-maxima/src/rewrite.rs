@@ -19,9 +19,8 @@
 //!   Functions rather than variables, because `stack_reset` in
 //!   `stackmaxima.mac` runs `kill(allbut [functions])`.
 //! * `load("stackmaxima.mac")`: removed; the build phase adds it.
-//! * `load("<library>")`: removed and collected as a library to load. A file
-//!   without any `load(...)` (as written by an optimised STACK install) gets
-//!   STACK's default libraries, [`DEFAULT_LIBRARIES`].
+//! * `load("<library>")`: removed and collected, but only for reporting:
+//!   which libraries are loaded is decided by [`libraries_to_load`].
 //! * `STACK_SETUP(true)` and the "STACK-Maxima started" print: removed.
 //! * Anything else: kept, with a warning.
 //!
@@ -36,7 +35,9 @@ use std::path::Path;
 /// Bump whenever the produced text changes; part of the image fingerprint.
 pub const REWRITE_VERSION: u32 = 1;
 
-/// STACK's default `maximalibraries` setting (see `db/install.php`).
+/// The libraries every endpoint loads unless `endpoint.toml` sets
+/// `maxima_libraries`. STACK is moving towards a fixed set for all
+/// installations; these are its defaults (see `db/install.php`).
 pub const DEFAULT_LIBRARIES: [&str; 4] = ["stats", "distrib", "descriptive", "simplex"];
 
 pub const WORK_DIR_FN: &str = "MAXIMAPOOL_WORK_DIR";
@@ -53,11 +54,8 @@ pub struct RewriteParams<'a> {
 pub struct Rewritten {
     /// The rewritten file, without any loading of STACK or libraries.
     pub core: String,
-    /// Libraries to load, in order (e.g. `stats`): those the file loaded, or
-    /// [`DEFAULT_LIBRARIES`] if it had no `load(...)` statements at all.
+    /// Libraries the file loaded, in order (e.g. `stats`).
     pub libraries: Vec<String>,
-    /// True if [`DEFAULT_LIBRARIES`] were substituted.
-    pub default_libraries: bool,
     /// True if the file came from an optimised-platform STACK install, which
     /// does not list its libraries.
     pub optimised_style: bool,
@@ -101,7 +99,6 @@ pub fn rewrite_maximalocal(source: &str, p: &RewriteParams) -> Result<Rewritten,
     let mut libraries = Vec::new();
     let mut found_setup = false;
     let mut optimised_style = false;
-    let mut saw_load = false;
 
     for stmt in &statements {
         let MPNodeType::Statement(expr, _) = &stmt.value else {
@@ -128,7 +125,6 @@ pub fn rewrite_maximalocal(source: &str, p: &RewriteParams) -> Result<Rewritten,
                         value: MPNodeType::String(lib),
                         ..
                     }] => {
-                        saw_load = true;
                         if lib != "stackmaxima.mac" && lib != "stackmaxima" {
                             libraries.push(lib.clone());
                         }
@@ -184,14 +180,9 @@ pub fn rewrite_maximalocal(source: &str, p: &RewriteParams) -> Result<Rewritten,
         core.push('\n');
     }
 
-    let default_libraries = !saw_load;
-    if default_libraries {
-        libraries = DEFAULT_LIBRARIES.iter().map(|l| l.to_string()).collect();
-    }
     Ok(Rewritten {
         core,
         libraries,
-        default_libraries,
         optimised_style,
         warnings,
     })
@@ -322,6 +313,29 @@ fn abbreviate(s: &str) -> String {
     }
 }
 
+/// Which libraries to load: `maxima_libraries` from `endpoint.toml` if set,
+/// otherwise always [`DEFAULT_LIBRARIES`]. Libraries the file loads beyond the
+/// defaults are not loaded; the returned warning names them.
+pub fn libraries_to_load(configured: Option<&[String]>, in_file: &[String]) -> (Vec<String>, Option<String>) {
+    if let Some(libs) = configured {
+        return (libs.to_vec(), None);
+    }
+    let extra: Vec<&str> = in_file
+        .iter()
+        .map(String::as_str)
+        .filter(|l| !DEFAULT_LIBRARIES.contains(l))
+        .collect();
+    let warning = (!extra.is_empty()).then(|| {
+        format!(
+            "maximalocal.mac loads {} beyond the default libraries ({}); only the defaults are loaded \
+             unless maxima_libraries is set in endpoint.toml",
+            extra.join(", "),
+            DEFAULT_LIBRARIES.join(", ")
+        )
+    });
+    (DEFAULT_LIBRARIES.iter().map(|l| l.to_string()).collect(), warning)
+}
+
 /// The text loaded while building an image: the directory functions for the
 /// build, the rewritten core, STACK itself, the libraries and a
 /// marker proving everything loaded.
@@ -375,7 +389,7 @@ mod tests {
         let v: MaximaVersion = "5.49.0".parse().unwrap();
         let r = rewrite_maximalocal(SERVER, &params(&v)).unwrap();
         assert_eq!(r.libraries, ["stats", "distrib"]);
-        assert!(!r.optimised_style && !r.default_libraries);
+        assert!(!r.optimised_style);
         assert!(r.warnings.is_empty(), "{:?}", r.warnings);
         let c = &r.core;
         reparses(c);
@@ -398,8 +412,7 @@ mod tests {
         let v: MaximaVersion = "5.47.0".parse().unwrap();
         let r = rewrite_maximalocal(OPTIMISED, &params(&v)).unwrap();
         assert!(r.optimised_style);
-        assert!(r.default_libraries);
-        assert_eq!(r.libraries, DEFAULT_LIBRARIES);
+        assert!(r.libraries.is_empty());
         assert!(r.warnings.is_empty(), "{:?}", r.warnings);
         reparses(&r.core);
         assert!(!r.core.contains("STACK_SETUP(true)"));
@@ -420,11 +433,26 @@ mod tests {
     }
 
     #[test]
-    fn only_stackmaxima_loaded_means_no_libraries() {
-        let v: MaximaVersion = "5.47.0".parse().unwrap();
-        let src = SERVER.replace("load(\"stats\")$\n", "").replace("load(\"distrib\")$\n", "");
-        let r = rewrite_maximalocal(&src, &params(&v)).unwrap();
-        assert!(r.libraries.is_empty() && !r.default_libraries);
+    fn library_choice() {
+        let defaults: Vec<String> = DEFAULT_LIBRARIES.iter().map(|s| s.to_string()).collect();
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+
+        // No configuration: always the defaults, whatever the file loads.
+        for file in [s(&[]), s(&["stats"]), defaults.clone()] {
+            let (libs, warning) = libraries_to_load(None, &file);
+            assert_eq!(libs, defaults);
+            assert!(warning.is_none());
+        }
+        // A library outside the defaults is reported, not loaded.
+        let (libs, warning) = libraries_to_load(None, &s(&["stats", "lsquares"]));
+        assert_eq!(libs, defaults);
+        assert!(warning.unwrap().contains("lsquares"));
+
+        // Configuration wins, even when empty.
+        let (libs, warning) = libraries_to_load(Some(&s(&["lsquares"])), &s(&["stats"]));
+        assert_eq!(libs, ["lsquares"]);
+        assert!(warning.is_none());
+        assert!(libraries_to_load(Some(&[]), &defaults).0.is_empty());
     }
 
     #[test]

@@ -19,7 +19,9 @@
 
 use crate::probe::{Probe, binary_identity};
 use crate::process::{CommandHook, maxima_string, run_with_input, tail};
-use crate::rewrite::{REWRITE_VERSION, RewriteParams, build_phase_script, process_setup, rewrite_maximalocal};
+use crate::rewrite::{
+    REWRITE_VERSION, RewriteParams, build_phase_script, libraries_to_load, process_setup, rewrite_maximalocal,
+};
 use crate::stack_sources::stack_library_version;
 use crate::MaximaVersion;
 use mp_config::fingerprint::fingerprint_endpoint_sources;
@@ -177,19 +179,9 @@ async fn ensure_image_inner(req: &BuildRequest<'_>, warnings: &mut Vec<String>) 
                 .into(),
         );
     }
-    let libraries = match &src.config.maxima_libraries {
-        Some(libs) => libs.clone(),
-        None => {
-            if rewritten.default_libraries {
-                warnings.push(format!(
-                    "maximalocal.mac loads no libraries, so STACK's defaults are used ({}); \
-                     set maxima_libraries in endpoint.toml to choose others",
-                    rewritten.libraries.join(", ")
-                ));
-            }
-            rewritten.libraries.clone()
-        }
-    };
+    let (libraries, library_warning) =
+        libraries_to_load(src.config.maxima_libraries.as_deref(), &rewritten.libraries);
+    warnings.extend(library_warning);
 
     // Fingerprint: user sources plus everything we derived from them.
     let identity = binary_identity(&install.binary).map_err(io_err("cannot stat", &install.binary))?;

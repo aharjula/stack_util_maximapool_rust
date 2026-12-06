@@ -59,9 +59,10 @@ async fn builds_and_reuses_an_image() {
         hook: &no_hook,
     };
     let first = ensure_image(&req).await;
-    assert_eq!(first.warnings.len(), 2, "optimised-style and default-library warnings: {:?}", first.warnings);
+    assert_eq!(first.warnings.len(), 1, "optimised-style warning: {:?}", first.warnings);
     let first = first.outcome.unwrap_or_else(|e| panic!("{e} (log: {:?})", e.log));
     assert!(matches!(first, BuildOutcome::Built(_)));
+    assert_eq!(first.manifest().libraries, ["stats", "distrib", "descriptive", "simplex"]);
 
     let second = ensure_image(&req).await.outcome.unwrap();
     assert!(matches!(second, BuildOutcome::UpToDate(_)));

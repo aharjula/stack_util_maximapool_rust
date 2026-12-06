@@ -16,9 +16,9 @@ pub struct EndpointConfig {
     pub maxima_version: Option<String>,
     /// Pin a Lisp instead of preferring SBCL > CLISP > GCL.
     pub lisp: Option<Lisp>,
-    /// Maxima libraries to load (e.g. `["stats", "distrib"]`). By default the
-    /// `load(...)` lines of `maximalocal.mac` are used; files from an
-    /// optimised STACK install do not have them, so set this for those.
+    /// Maxima libraries to load (e.g. `["stats", "distrib"]`). When absent,
+    /// STACK's defaults are loaded (stats, distrib, descriptive, simplex),
+    /// whatever `maximalocal.mac` loads.
     pub maxima_libraries: Option<Vec<String>>,
     /// gnuplot for this endpoint, overriding the global `gnuplot`; a bare
     /// name is looked up in `PATH`.

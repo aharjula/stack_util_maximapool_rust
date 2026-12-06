@@ -147,11 +147,11 @@ Rewritten:
   - Everything else, notably the units block, is kept byte for byte.
 - Trailing `load("stackmaxima.mac")`, `STACK_SETUP(true)` and the
   "STACK-Maxima started" print are removed. The build phase adds its own loads.
-- Library loads (`load("stats")` etc.) are removed and collected.
-  `maxima_libraries` in `endpoint.toml` always overrides the collected list.
-  Otherwise, a file with no `load(...)` statements at all gets STACK's default
-  set (`stats, distrib, descriptive, simplex`), with a warning. A file that
-  loads only `stackmaxima.mac` gets no libraries. Optimised-install files
+- Library loads (`load("stats")` etc.) are removed. The libraries loaded are
+  `maxima_libraries` from `endpoint.toml` if set, otherwise **always** STACK's
+  defaults (`stats, distrib, descriptive, simplex`), whatever the file loads.
+  STACK is moving towards the same fixed set for every installation. Libraries
+  the file loads beyond the defaults are reported in a warning. Optimised-install files
   should not be supplied, but they are accepted with a warning: their
   `STACK_SETUP(true)` is removed, and the build phase always loads
   `stackmaxima.mac` (found via the `stack/stack/maxima` search path) plus the
