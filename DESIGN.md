@@ -543,7 +543,7 @@ Implementation (M7), in `packaging/` (installation steps in its README):
   - `systemd/maximapool.sysusers` creates the `maximapool-admin` group.
 - `docker/Dockerfile`, multi-stage on Debian 13:
   - The server is built with Debian's `rustc`, which keeps the 1.85 minimum honest.
-  - Maxima is built from source for each version in `MAXIMA_VERSIONS` and each Lisp in `MAXIMA_LISPS` (default 5.49.0 on SBCL, GCL and CLISP). Debian 13 packages only a GCL Maxima, 5.47.0.
+  - Maxima is built from source for each version in `MAXIMA_VERSIONS` and each Lisp in `MAXIMA_LISPS` (default 5.49.0 on SBCL and CLISP). Debian 13 packages only a GCL Maxima, 5.47.0. GCL is not a default: it calls `personality()` with `ADDR_NO_RANDOMIZE` and `READ_IMPLIES_EXEC`, which Docker's default seccomp profile refuses, so it segfaults both in `docker build` and at run time unless seccomp is relaxed.
   - The runtime stage has the Lisps and `gnuplot-nox`. The server is the entrypoint and PID 1 (no `--init`).
   - The image appends a `[[maxima]]` entry for each version to its configuration.
   - Full isolation needs `--cap-add SYS_ADMIN --security-opt apparmor=unconfined`. Docker's default privileges need the namespace and cgroup layers turned off. The README has the table.

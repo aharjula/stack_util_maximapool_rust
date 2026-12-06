@@ -109,10 +109,16 @@ To give a user access to `status` and `reload`:
 docker build -f packaging/docker/Dockerfile -t maximapool .
 # Other versions or Lisps:
 docker build -f packaging/docker/Dockerfile -t maximapool \
-  --build-arg MAXIMA_VERSIONS="5.47.0 5.49.0" --build-arg MAXIMA_LISPS="sbcl gcl" .
+  --build-arg MAXIMA_VERSIONS="5.47.0 5.49.0" --build-arg MAXIMA_LISPS="sbcl clisp ecl" .
 ```
 
-Maxima is built from source for every listed version and Lisp, which takes a while.
+Maxima is built from source for every listed version and Lisp, which takes a while. The default Lisps are SBCL and CLISP.
+
+**GCL is not in the image by default.**
+- **Why:** GCL calls `personality()` (`ADDR_NO_RANDOMIZE`, `READ_IMPLIES_EXEC`), and Docker's default seccomp profile refuses those flags, so GCL segfaults at its first start.
+- **What it needs:** a seccomp profile that allows those calls, `--security-opt seccomp=unconfined` or your own, both while building the image and when running it.
+- **Recommendation:** for Maxima on GCL, the systemd installation is simpler.
+- **What happens if you list it:** a build with `gcl` in `MAXIMA_LISPS` stops at once if GCL cannot run.
 
 **Run it:**
 
@@ -144,6 +150,7 @@ docker exec maximapool maximapool reload
 | `separate_uids` | `CAP_SETUID`, `CAP_SETGID`, `CAP_CHOWN`, `CAP_KILL`, `CAP_DAC_OVERRIDE`, `CAP_FOWNER` | works (default capabilities) |
 | `seccomp`, `no_new_privs`, `rlimits` | nothing | works |
 | `mount_namespace`, `pid_namespace`, `ipc_namespace`, `uts_namespace`, `net_namespace` | `--cap-add SYS_ADMIN`, and mounts allowed: `--security-opt apparmor=unconfined` (Docker's AppArmor profile forbids `mount`) | fails: turn them off |
+| Maxima on GCL | `personality()` allowed: `--security-opt seccomp=unconfined` or a custom profile | GCL segfaults; use SBCL, CLISP or ECL |
 | `cgroups` | a private cgroup namespace (the default on cgroup v2) and `--cap-add SYS_ADMIN` with mounts allowed, so that the server can make the read-only cgroup mount writable | fails: turn it off |
 
 An enabled layer that cannot be applied stops the server at startup, naming the setting to turn off. The exception is cgroups, which only warn.

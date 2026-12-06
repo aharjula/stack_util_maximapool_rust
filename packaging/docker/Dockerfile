@@ -8,7 +8,10 @@
 #   MAXIMA_VERSIONS  space-separated Maxima versions, each installed as
 #                    /opt/maxima-<version> (default: 5.49.0)
 #   MAXIMA_LISPS     Lisps to build each version for, as Debian package
-#                    names: sbcl, gcl, clisp, ecl (default: sbcl gcl clisp)
+#                    names: sbcl, clisp, ecl, gcl (default: sbcl clisp).
+#                    GCL calls personality(), which Docker's default seccomp
+#                    profile refuses: it needs seccomp=unconfined (or a
+#                    profile allowing personality) to build and to run.
 # See packaging/README.md for running it and the isolation flags.
 
 ARG DEBIAN=trixie
@@ -26,13 +29,19 @@ RUN cargo build --release --locked -p mp-server \
 # Maxima from source, one installation per version with every Lisp.
 FROM debian:${DEBIAN} AS maxima
 ARG MAXIMA_VERSIONS="5.49.0"
-ARG MAXIMA_LISPS="sbcl gcl clisp"
+ARG MAXIMA_LISPS="sbcl clisp"
 RUN apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates curl build-essential \
       texinfo perl python3 ${MAXIMA_LISPS} \
  && rm -rf /var/lib/apt/lists/*
 # GCL must run in ANSI mode to build Maxima.
 ENV GCL_ANSI=t
+RUN case " ${MAXIMA_LISPS} " in *" gcl "*) \
+      gcl -batch -eval '(si::bye 0)' || { \
+        echo "GCL cannot run here: Docker's default seccomp profile refuses its personality() calls." >&2; \
+        echo "Build without gcl in MAXIMA_LISPS, or with a builder that allows them (see packaging/README.md)." >&2; \
+        exit 1; };; \
+    esac
 RUN set -eux; \
     for v in ${MAXIMA_VERSIONS}; do \
       curl -fsSL -o /tmp/maxima.tar.gz \
@@ -50,7 +59,7 @@ RUN set -eux; \
 
 FROM debian:${DEBIAN}-slim
 ARG MAXIMA_VERSIONS="5.49.0"
-ARG MAXIMA_LISPS="sbcl gcl clisp"
+ARG MAXIMA_LISPS="sbcl clisp"
 # The Lisp runtimes run the saved images; gnuplot draws STACK's plots.
 RUN apt-get update \
  && apt-get install -y --no-install-recommends ${MAXIMA_LISPS} gnuplot-nox \
