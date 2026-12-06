@@ -30,6 +30,8 @@ pub struct EndpointConfig {
     pub max_request_timeout: Option<Duration>,
     /// HTTP Basic auth. Absent means no auth.
     pub auth: Option<AuthConfig>,
+    /// Overrides `pool.spawner` for this endpoint.
+    pub spawner: Option<crate::global::SpawnerKind>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

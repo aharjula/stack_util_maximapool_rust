@@ -121,6 +121,8 @@ pub struct PoolConfig {
     pub pooled_memory_share: f64,
     /// Minimum number of ready processes per endpoint, unless overridden.
     pub default_floor: u32,
+    /// How workers are started, unless an endpoint says otherwise.
+    pub spawner: SpawnerKind,
 }
 
 impl Default for PoolConfig {
@@ -128,7 +130,30 @@ impl Default for PoolConfig {
         PoolConfig {
             pooled_memory_share: 0.5,
             default_floor: 10,
+            spawner: SpawnerKind::Exec,
         }
+    }
+}
+
+/// How workers are started (DESIGN §8, §12).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SpawnerKind {
+    /// Each worker is a fresh exec of the endpoint's image.
+    #[default]
+    Exec,
+    /// Workers are forked from a mother process running the image: faster
+    /// startup and far less memory per worker. SBCL images only; others use
+    /// exec.
+    Fork,
+}
+
+impl std::fmt::Display for SpawnerKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            SpawnerKind::Exec => "exec",
+            SpawnerKind::Fork => "fork",
+        })
     }
 }
 
