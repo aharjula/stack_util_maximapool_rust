@@ -16,9 +16,9 @@
 //! its problems, so that the server can answer its requests with a 500 that
 //! explains them instead of a 404.
 
+use crate::ConfigError;
 use crate::endpoint::EndpointConfig;
 use crate::name::validate_endpoint_name;
-use crate::ConfigError;
 use std::path::{Path, PathBuf};
 
 pub const MAXIMALOCAL_FILE: &str = "maximalocal.mac";
@@ -137,9 +137,7 @@ fn inspect_endpoint(name: String, dir: PathBuf) -> DiscoveredEndpoint {
     if !stack_maxima_dir.is_dir() {
         problems.push(format!("missing directory {STACK_MAXIMA_DIR}"));
     } else if !stack_maxima_dir.join(STACK_MAXIMA_LIBRARY).is_file() {
-        problems.push(format!(
-            "missing {STACK_MAXIMA_DIR}/{STACK_MAXIMA_LIBRARY}"
-        ));
+        problems.push(format!("missing {STACK_MAXIMA_DIR}/{STACK_MAXIMA_LIBRARY}"));
     }
 
     let config = match EndpointConfig::load_from_dir(&dir) {

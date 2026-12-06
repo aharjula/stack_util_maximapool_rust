@@ -14,15 +14,19 @@ mod sandbox_check;
 
 use clap::{Parser, Subcommand};
 use mp_config::{
-    discover_endpoints, fingerprint_endpoint_sources, resolve_maxima_binaries, GlobalConfig,
-    MaximaBinaries, DEFAULT_CONFIG_PATH,
+    DEFAULT_CONFIG_PATH, GlobalConfig, MaximaBinaries, discover_endpoints,
+    fingerprint_endpoint_sources, resolve_maxima_binaries,
 };
 use serde::Serialize;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 #[derive(Parser)]
-#[command(name = "maximapool", version, about = "A process pool of sandboxed Maxima processes for STACK")]
+#[command(
+    name = "maximapool",
+    version,
+    about = "A process pool of sandboxed Maxima processes for STACK"
+)]
 struct Cli {
     /// Global configuration file.
     #[arg(short, long, global = true, default_value = DEFAULT_CONFIG_PATH)]
@@ -96,11 +100,18 @@ fn main() -> ExitCode {
             };
             let summary = runtime().block_on(sandbox_check::sandbox_check(&cfg));
             if json {
-                println!("{}", serde_json::to_string_pretty(&summary).expect("summary serialises"));
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&summary).expect("summary serialises")
+                );
             } else {
                 sandbox_check::print_text(&summary);
             }
-            if summary.failed() { ExitCode::FAILURE } else { ExitCode::SUCCESS }
+            if summary.failed() {
+                ExitCode::FAILURE
+            } else {
+                ExitCode::SUCCESS
+            }
         }
         Command::Build {
             endpoints,
@@ -112,11 +123,18 @@ fn main() -> ExitCode {
             };
             let summary = runtime().block_on(build::build(&cfg, &endpoints, force));
             if json {
-                println!("{}", serde_json::to_string_pretty(&summary).expect("summary serialises"));
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&summary).expect("summary serialises")
+                );
             } else {
                 build::print_text(&summary);
             }
-            if summary.failed() { ExitCode::FAILURE } else { ExitCode::SUCCESS }
+            if summary.failed() {
+                ExitCode::FAILURE
+            } else {
+                ExitCode::SUCCESS
+            }
         }
     }
 }
@@ -146,11 +164,18 @@ fn check(config_path: &std::path::Path, json: bool) -> ExitCode {
 
     let failed = !report.errors.is_empty() || report.endpoints.iter().any(|e| !e.ok);
     if json {
-        println!("{}", serde_json::to_string_pretty(&report).expect("report serialises"));
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report).expect("report serialises")
+        );
     } else {
         print_text(&report);
     }
-    if failed { ExitCode::FAILURE } else { ExitCode::SUCCESS }
+    if failed {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    }
 }
 
 fn fill_report(cfg: &GlobalConfig, report: &mut Report) {

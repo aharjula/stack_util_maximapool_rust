@@ -45,10 +45,25 @@ mod tests {
     fn names() {
         assert!(validate_endpoint_name("production").is_ok());
         assert!(validate_endpoint_name("stack-4.6_test.1").is_ok());
-        assert!(matches!(validate_endpoint_name(""), Err(InvalidName::Empty)));
-        assert!(matches!(validate_endpoint_name("a b"), Err(InvalidName::BadCharacters(_))));
-        assert!(matches!(validate_endpoint_name("ä"), Err(InvalidName::BadCharacters(_))));
-        assert!(matches!(validate_endpoint_name(".."), Err(InvalidName::Dots(_))));
-        assert!(matches!(validate_endpoint_name("metrics"), Err(InvalidName::Reserved(_))));
+        assert!(matches!(
+            validate_endpoint_name(""),
+            Err(InvalidName::Empty)
+        ));
+        assert!(matches!(
+            validate_endpoint_name("a b"),
+            Err(InvalidName::BadCharacters(_))
+        ));
+        assert!(matches!(
+            validate_endpoint_name("ä"),
+            Err(InvalidName::BadCharacters(_))
+        ));
+        assert!(matches!(
+            validate_endpoint_name(".."),
+            Err(InvalidName::Dots(_))
+        ));
+        assert!(matches!(
+            validate_endpoint_name("metrics"),
+            Err(InvalidName::Reserved(_))
+        ));
     }
 }

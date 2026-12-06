@@ -171,7 +171,12 @@ fn ret_value(t: &Target) -> u32 {
 }
 
 fn stmt(code: u16, k: u32) -> sock_filter {
-    sock_filter { code, jt: 0, jf: 0, k }
+    sock_filter {
+        code,
+        jt: 0,
+        jf: 0,
+        k,
+    }
 }
 
 fn jump(code: u16, k: u32, jt: u8, jf: u8) -> sock_filter {
@@ -180,7 +185,8 @@ fn jump(code: u16, k: u32, jt: u8, jf: u8) -> sock_filter {
 
 /// Whether the kernel supports seccomp filters at all.
 pub fn kernel_supports_seccomp() -> bool {
-    std::fs::read_to_string("/proc/self/status").is_ok_and(|s| s.lines().any(|l| l.starts_with("Seccomp:")))
+    std::fs::read_to_string("/proc/self/status")
+        .is_ok_and(|s| s.lines().any(|l| l.starts_with("Seccomp:")))
 }
 
 #[cfg(test)]
@@ -221,9 +227,18 @@ mod tests {
     fn decisions() {
         let p = filter();
         let deny = SECCOMP_RET_ERRNO | libc::EPERM as u32;
-        assert_eq!(run(&p, AUDIT_ARCH, libc::SYS_read as u32, 0), SECCOMP_RET_ALLOW);
-        assert_eq!(run(&p, AUDIT_ARCH, libc::SYS_execve as u32, 0), SECCOMP_RET_ALLOW);
-        assert_eq!(run(&p, AUDIT_ARCH, libc::SYS_personality as u32, 0), SECCOMP_RET_ALLOW);
+        assert_eq!(
+            run(&p, AUDIT_ARCH, libc::SYS_read as u32, 0),
+            SECCOMP_RET_ALLOW
+        );
+        assert_eq!(
+            run(&p, AUDIT_ARCH, libc::SYS_execve as u32, 0),
+            SECCOMP_RET_ALLOW
+        );
+        assert_eq!(
+            run(&p, AUDIT_ARCH, libc::SYS_personality as u32, 0),
+            SECCOMP_RET_ALLOW
+        );
         assert_eq!(run(&p, AUDIT_ARCH, libc::SYS_ptrace as u32, 0), deny);
         assert_eq!(run(&p, AUDIT_ARCH, libc::SYS_mount as u32, 0), deny);
         assert_eq!(run(&p, AUDIT_ARCH, libc::SYS_unshare as u32, 0), deny);
@@ -233,11 +248,33 @@ mod tests {
         );
         // Plain fork/thread creation is fine, namespaces are not.
         let thread_flags = (libc::CLONE_VM | libc::CLONE_THREAD | libc::CLONE_SIGHAND) as u32;
-        assert_eq!(run(&p, AUDIT_ARCH, libc::SYS_clone as u32, thread_flags), SECCOMP_RET_ALLOW);
-        assert_eq!(run(&p, AUDIT_ARCH, libc::SYS_clone as u32, libc::CLONE_NEWNET as u32), deny);
-        assert_eq!(run(&p, AUDIT_ARCH, libc::SYS_clone as u32, libc::CLONE_NEWUSER as u32), deny);
+        assert_eq!(
+            run(&p, AUDIT_ARCH, libc::SYS_clone as u32, thread_flags),
+            SECCOMP_RET_ALLOW
+        );
+        assert_eq!(
+            run(
+                &p,
+                AUDIT_ARCH,
+                libc::SYS_clone as u32,
+                libc::CLONE_NEWNET as u32
+            ),
+            deny
+        );
+        assert_eq!(
+            run(
+                &p,
+                AUDIT_ARCH,
+                libc::SYS_clone as u32,
+                libc::CLONE_NEWUSER as u32
+            ),
+            deny
+        );
         // Foreign architecture.
-        assert_eq!(run(&p, 0x4000_0003, libc::SYS_read as u32, 0), SECCOMP_RET_KILL_PROCESS);
+        assert_eq!(
+            run(&p, 0x4000_0003, libc::SYS_read as u32, 0),
+            SECCOMP_RET_KILL_PROCESS
+        );
         #[cfg(target_arch = "x86_64")]
         assert_eq!(run(&p, AUDIT_ARCH, 0x4000_0000 | 1, 0), deny);
     }

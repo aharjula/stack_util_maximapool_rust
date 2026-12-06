@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-use mp_config::{discover_endpoints, fingerprint_endpoint_sources, Lisp};
+use mp_config::{Lisp, discover_endpoints, fingerprint_endpoint_sources};
 use std::fs;
 use std::path::Path;
 
@@ -8,7 +8,11 @@ fn make_endpoint(root: &Path, name: &str) -> std::path::PathBuf {
     fs::create_dir_all(dir.join("stack/stack/maxima")).unwrap();
     fs::write(dir.join("maximalocal.mac"), "/* local */\n").unwrap();
     fs::write(dir.join("stack/settings.php"), "<?php\n").unwrap();
-    fs::write(dir.join("stack/stack/maxima/stackmaxima.mac"), "stackmaximaversion:1$\n").unwrap();
+    fs::write(
+        dir.join("stack/stack/maxima/stackmaxima.mac"),
+        "stackmaximaversion:1$\n",
+    )
+    .unwrap();
     dir
 }
 
@@ -22,7 +26,11 @@ fn discovers_good_and_broken_endpoints() {
     fs::write(staging.join("endpoint.toml"), "lisp = \"gcl\"\nfloor = 2\n").unwrap();
 
     let legacy = make_endpoint(r, "legacy");
-    fs::rename(legacy.join("maximalocal.mac"), legacy.join("stackmaxima.mac")).unwrap();
+    fs::rename(
+        legacy.join("maximalocal.mac"),
+        legacy.join("stackmaxima.mac"),
+    )
+    .unwrap();
 
     let broken = r.join("broken");
     fs::create_dir(&broken).unwrap();
@@ -45,7 +53,14 @@ fn discovers_good_and_broken_endpoints() {
     assert_eq!(staging.config.lisp, Some(Lisp::Gcl));
 
     let legacy = d.get("legacy").unwrap();
-    assert!(legacy.outcome.as_ref().unwrap().maximalocal.ends_with("stackmaxima.mac"));
+    assert!(
+        legacy
+            .outcome
+            .as_ref()
+            .unwrap()
+            .maximalocal
+            .ends_with("stackmaxima.mac")
+    );
     assert_eq!(legacy.warnings.len(), 1);
 
     let problems = d.get("broken").unwrap().outcome.as_ref().unwrap_err();

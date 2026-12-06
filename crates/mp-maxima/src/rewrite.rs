@@ -27,8 +27,8 @@
 //! `:lisp` lines are not Maxima syntax, cannot be used in a loaded file, and
 //! are dropped with a warning.
 
-use crate::process::maxima_string;
 use crate::MaximaVersion;
+use crate::process::maxima_string;
 use stack_maxima_parser::parser::{MPNode, MPNodeType, StackMaximaParser};
 use std::path::Path;
 
@@ -66,7 +66,9 @@ pub struct Rewritten {
 pub enum RewriteError {
     #[error("maximalocal.mac could not be parsed: {0}")]
     Parse(String),
-    #[error("maximalocal.mac does not define STACK_SETUP(ex):=block(...); is this the file from STACK's healthcheck page?")]
+    #[error(
+        "maximalocal.mac does not define STACK_SETUP(ex):=block(...); is this the file from STACK's healthcheck page?"
+    )]
     NoStackSetup,
     #[error("maximalocal.mac: STACK_SETUP does not set {0}")]
     MissingSetting(&'static str),
@@ -115,16 +117,20 @@ pub fn rewrite_maximalocal(source: &str, p: &RewriteParams) -> Result<Rewritten,
             {
                 splices.push(remove);
             }
-            MPNodeType::Operation(lhs, op, body, _) if op == ":=" && is_call_to(lhs, "STACK_SETUP") => {
+            MPNodeType::Operation(lhs, op, body, _)
+                if op == ":=" && is_call_to(lhs, "STACK_SETUP") =>
+            {
                 found_setup = true;
                 rewrite_setup(body, p, &mut splices)?;
             }
             MPNodeType::FunctionCall(name, args) if is_identifier(name, &["load"]) => {
                 match args.as_slice() {
-                    [MPNode {
-                        value: MPNodeType::String(lib),
-                        ..
-                    }] => {
+                    [
+                        MPNode {
+                            value: MPNodeType::String(lib),
+                            ..
+                        },
+                    ] => {
                         if lib != "stackmaxima.mac" && lib != "stackmaxima" {
                             libraries.push(lib.clone());
                         }
@@ -172,7 +178,10 @@ pub fn rewrite_maximalocal(source: &str, p: &RewriteParams) -> Result<Rewritten,
         ("file_search_lisp", p.logs_dir, "{lisp}"),
     ] {
         let pattern = format!("{}/###.{ext}", dir.display());
-        core.push_str(&format!("{var}:append([{}], {var})$\n", maxima_string(&pattern)));
+        core.push_str(&format!(
+            "{var}:append([{}], {var})$\n",
+            maxima_string(&pattern)
+        ));
     }
     core.push('\n');
     core.push_str(body.trim_start());
@@ -188,11 +197,23 @@ pub fn rewrite_maximalocal(source: &str, p: &RewriteParams) -> Result<Rewritten,
     })
 }
 
-fn rewrite_setup(body: &MPNode, p: &RewriteParams, splices: &mut Vec<Splice>) -> Result<(), RewriteError> {
+fn rewrite_setup(
+    body: &MPNode,
+    p: &RewriteParams,
+    splices: &mut Vec<Splice>,
+) -> Result<(), RewriteError> {
     let wanted: [(&'static str, String, bool); 7] = [
         ("MAXIMA_PLATFORM", maxima_string("server"), false),
-        ("MAXIMA_VERSION_NUM_EXPECTED", p.version.stack_version_num(), false),
-        ("MAXIMA_VERSION_EXPECTED", maxima_string(p.version.as_str()), false),
+        (
+            "MAXIMA_VERSION_NUM_EXPECTED",
+            p.version.stack_version_num(),
+            false,
+        ),
+        (
+            "MAXIMA_VERSION_EXPECTED",
+            maxima_string(p.version.as_str()),
+            false,
+        ),
         ("GNUPLOT_CMD", maxima_string(p.gnuplot), false),
         ("URL_BASE", maxima_string("!ploturl!"), false),
         ("maxima_tempdir", format!("{WORK_DIR_FN}()"), true),
@@ -316,7 +337,10 @@ fn abbreviate(s: &str) -> String {
 /// Which libraries to load: `maxima_libraries` from `endpoint.toml` if set,
 /// otherwise always [`DEFAULT_LIBRARIES`]. Libraries the file loads beyond the
 /// defaults are not loaded; the returned warning names them.
-pub fn libraries_to_load(configured: Option<&[String]>, in_file: &[String]) -> (Vec<String>, Option<String>) {
+pub fn libraries_to_load(
+    configured: Option<&[String]>,
+    in_file: &[String],
+) -> (Vec<String>, Option<String>) {
     if let Some(libs) = configured {
         return (libs.to_vec(), None);
     }
@@ -333,13 +357,21 @@ pub fn libraries_to_load(configured: Option<&[String]>, in_file: &[String]) -> (
             DEFAULT_LIBRARIES.join(", ")
         )
     });
-    (DEFAULT_LIBRARIES.iter().map(|l| l.to_string()).collect(), warning)
+    (
+        DEFAULT_LIBRARIES.iter().map(|l| l.to_string()).collect(),
+        warning,
+    )
 }
 
 /// The text loaded while building an image: the directory functions for the
 /// build, the rewritten core, STACK itself, the libraries and a
 /// marker proving everything loaded.
-pub fn build_phase_script(core: &str, libraries: &[String], work_dir: &Path, output_dir: &Path) -> String {
+pub fn build_phase_script(
+    core: &str,
+    libraries: &[String],
+    work_dir: &Path,
+    output_dir: &Path,
+) -> String {
     let mut s = dir_functions(work_dir, output_dir);
     s.push('\n');
     s.push_str(core);
@@ -352,7 +384,10 @@ pub fn build_phase_script(core: &str, libraries: &[String], work_dir: &Path, out
 
 /// The per-process setup sent to a freshly started image.
 pub fn process_setup(work_dir: &Path, output_dir: &Path) -> String {
-    format!("{} STACK_SETUP(true)$\n", dir_functions(work_dir, output_dir))
+    format!(
+        "{} STACK_SETUP(true)$\n",
+        dir_functions(work_dir, output_dir)
+    )
 }
 
 fn dir_functions(work_dir: &Path, output_dir: &Path) -> String {
@@ -381,7 +416,11 @@ mod tests {
 
     fn reparses(text: &str) {
         let mut p = StackMaximaParser::new_no_insertions();
-        assert!(p.parse(text.to_string()).is_some() && p.errors.is_empty(), "{:?}\n{text}", p.errors);
+        assert!(
+            p.parse(text.to_string()).is_some() && p.errors.is_empty(),
+            "{:?}\n{text}",
+            p.errors
+        );
     }
 
     #[test]
@@ -393,7 +432,10 @@ mod tests {
         assert!(r.warnings.is_empty(), "{:?}", r.warnings);
         let c = &r.core;
         reparses(c);
-        assert!(!c.contains("/var/www/moodle") && !c.contains("/var/moodledata"), "{c}");
+        assert!(
+            !c.contains("/var/www/moodle") && !c.contains("/var/moodledata"),
+            "{c}"
+        );
         assert!(c.contains("\"/etc/maximapool/endpoints/prod/stack/stack/maxima/###.{mac,mc}\""));
         assert!(c.contains("\"/var/lib/maximapool/prod/logs/###.{lisp}\""));
         assert!(c.contains("MAXIMA_VERSION_NUM_EXPECTED:49.0,"));
@@ -402,7 +444,10 @@ mod tests {
         assert!(c.contains("maxima_tempdir:MAXIMAPOOL_WORK_DIR(),"));
         assert!(c.contains("IMAGE_DIR:MAXIMAPOOL_OUTPUT_DIR(),"));
         assert!(c.contains("GNUPLOT_CMD:\"/usr/bin/gnuplot\","));
-        assert!(c.contains("stack_unit_si_prefix_code:["), "units block kept");
+        assert!(
+            c.contains("stack_unit_si_prefix_code:["),
+            "units block kept"
+        );
         assert!(c.contains(r#"PLOT_TERM_OPT:"dynamic font \",11\" linewidth 1.2""#));
         assert!(!c.contains("load(") && !c.contains("STACK-Maxima started"));
     }
@@ -426,7 +471,8 @@ mod tests {
         let b = rewrite_maximalocal(OPTIMISED, &params(&v)).unwrap().core;
         // Apart from MAXIMA_PLATFORM, which is rewritten, the files only differ
         // in what follows STACK_SETUP, which is removed.
-        let setup = |s: &str| s[s.find("STACK_SETUP(ex)").unwrap()..s.find("true)$").unwrap()].to_string();
+        let setup =
+            |s: &str| s[s.find("STACK_SETUP(ex)").unwrap()..s.find("true)$").unwrap()].to_string();
         assert_eq!(setup(&a), setup(&b));
         let head = |s: &str| s[..s.find("STACK_SETUP(ex)").unwrap()].to_string();
         assert_eq!(head(&a), head(&b));
@@ -469,8 +515,14 @@ mod tests {
     #[test]
     fn errors() {
         let v: MaximaVersion = "5.47.0".parse().unwrap();
-        assert_eq!(rewrite_maximalocal("x:1$", &params(&v)), Err(RewriteError::NoStackSetup));
-        assert!(matches!(rewrite_maximalocal("x:(1$", &params(&v)), Err(RewriteError::Parse(_))));
+        assert_eq!(
+            rewrite_maximalocal("x:1$", &params(&v)),
+            Err(RewriteError::NoStackSetup)
+        );
+        assert!(matches!(
+            rewrite_maximalocal("x:(1$", &params(&v)),
+            Err(RewriteError::Parse(_))
+        ));
         let no_tmp = SERVER.replace("maxima_tempdir:", "other_dir:");
         assert_eq!(
             rewrite_maximalocal(&no_tmp, &params(&v)),

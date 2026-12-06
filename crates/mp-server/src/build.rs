@@ -5,12 +5,12 @@
 //! schedules builds with `limits.max_concurrent_builds`.
 
 use mp_config::binaries::find_in_path;
-use mp_config::{discover_endpoints, resolve_maxima_binaries, GlobalConfig};
-use mp_maxima::image::{ensure_image, BuildOutcome, BuildRequest};
-use mp_maxima::probe::{probe_all, BinaryProbe};
-use mp_sandbox::{Sandbox, SandboxSettings};
+use mp_config::{GlobalConfig, discover_endpoints, resolve_maxima_binaries};
+use mp_maxima::image::{BuildOutcome, BuildRequest, ensure_image};
+use mp_maxima::probe::{BinaryProbe, probe_all};
 use mp_maxima::select::select_installation;
 use mp_maxima::stack_sources::supported_maxima_versions;
+use mp_sandbox::{Sandbox, SandboxSettings};
 use serde::Serialize;
 use std::path::Path;
 use std::time::Duration;
@@ -84,7 +84,10 @@ pub async fn build(cfg: &GlobalConfig, only: &[String], force: bool) -> BuildSum
         .collect();
     if selected.is_empty() {
         if only.is_empty() {
-            s.warnings.push(format!("no endpoints found in {}", cfg.endpoints_dir.display()));
+            s.warnings.push(format!(
+                "no endpoints found in {}",
+                cfg.endpoints_dir.display()
+            ));
         }
         return s;
     }
@@ -101,10 +104,16 @@ pub async fn build(cfg: &GlobalConfig, only: &[String], force: bool) -> BuildSum
     let bins = resolve_maxima_binaries(cfg);
     s.warnings.extend(bins.warnings);
     s.errors.extend(bins.errors);
-    let binary_paths = bins.binaries.map(|b| b.paths().to_vec()).unwrap_or_default();
+    let binary_paths = bins
+        .binaries
+        .map(|b| b.paths().to_vec())
+        .unwrap_or_default();
 
     if let Err(e) = std::fs::create_dir_all(&cfg.state_dir) {
-        s.errors.push(format!("cannot create state_dir {}: {e}", cfg.state_dir.display()));
+        s.errors.push(format!(
+            "cannot create state_dir {}: {e}",
+            cfg.state_dir.display()
+        ));
         return s;
     }
     if sandbox.active().separate_uids {
@@ -113,7 +122,11 @@ pub async fn build(cfg: &GlobalConfig, only: &[String], force: bool) -> BuildSum
             s.errors.push(format!(
                 "worker uids cannot reach state_dir {}: no 'x' permission for others on {}",
                 cfg.state_dir.display(),
-                blocked.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", ")
+                blocked
+                    .iter()
+                    .map(|p| p.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
             ));
             return s;
         }
@@ -124,8 +137,11 @@ pub async fn build(cfg: &GlobalConfig, only: &[String], force: bool) -> BuildSum
         let src = match &ep.outcome {
             Ok(src) => src,
             Err(problems) => {
-                s.endpoints
-                    .push(EndpointBuild::failed(&ep.name, problems.join("; "), ep.warnings.clone()));
+                s.endpoints.push(EndpointBuild::failed(
+                    &ep.name,
+                    problems.join("; "),
+                    ep.warnings.clone(),
+                ));
                 continue;
             }
         };
@@ -136,14 +152,16 @@ pub async fn build(cfg: &GlobalConfig, only: &[String], force: bool) -> BuildSum
         {
             Ok(v) => v,
             Err(e) => {
-                s.endpoints.push(EndpointBuild::failed(&ep.name, e, warnings));
+                s.endpoints
+                    .push(EndpointBuild::failed(&ep.name, e, warnings));
                 continue;
             }
         };
         let install = match select_installation(&probes, &supported, &src.config) {
             Ok(p) => p,
             Err(e) => {
-                s.endpoints.push(EndpointBuild::failed(&ep.name, e, warnings));
+                s.endpoints
+                    .push(EndpointBuild::failed(&ep.name, e, warnings));
                 continue;
             }
         };
@@ -202,7 +220,8 @@ async fn probe(
     let scratch = state_dir.join("probe-userdir");
     let _ = std::fs::remove_dir_all(&scratch);
     if let Err(e) = std::fs::create_dir_all(&scratch) {
-        s.errors.push(format!("cannot create {}: {e}", scratch.display()));
+        s.errors
+            .push(format!("cannot create {}: {e}", scratch.display()));
         return Vec::new();
     }
     let probes = probe_all(
@@ -241,7 +260,9 @@ fn resolve_gnuplot(configured: &str, warnings: &mut Vec<String>) -> String {
     match find_in_path(configured, std::env::var_os("PATH").as_deref()) {
         Some(p) => p.display().to_string(),
         None => {
-            warnings.push(format!("gnuplot '{configured}' was not found in PATH; plots will fail"));
+            warnings.push(format!(
+                "gnuplot '{configured}' was not found in PATH; plots will fail"
+            ));
             configured.to_string()
         }
     }

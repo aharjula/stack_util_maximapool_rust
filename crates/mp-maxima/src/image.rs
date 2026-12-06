@@ -17,16 +17,17 @@
 //! current -> images/<...>    switched atomically after success
 //! ```
 
+use crate::MaximaVersion;
 use crate::probe::{Probe, binary_identity};
 use crate::process::{Confine, maxima_string, run_with_input, tail};
-use mp_sandbox::{Isolation, Profile};
 use crate::rewrite::{
-    REWRITE_VERSION, RewriteParams, build_phase_script, libraries_to_load, process_setup, rewrite_maximalocal,
+    REWRITE_VERSION, RewriteParams, build_phase_script, libraries_to_load, process_setup,
+    rewrite_maximalocal,
 };
 use crate::stack_sources::stack_library_version;
-use crate::MaximaVersion;
 use mp_config::fingerprint::fingerprint_endpoint_sources;
 use mp_config::{EndpointSource, Lisp};
+use mp_sandbox::{Isolation, Profile};
 use serde::{Deserialize, Serialize};
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
@@ -153,7 +154,10 @@ pub async fn ensure_image(req: &BuildRequest<'_>) -> BuildReport {
     BuildReport { outcome, warnings }
 }
 
-async fn ensure_image_inner(req: &BuildRequest<'_>, warnings: &mut Vec<String>) -> Result<BuildOutcome, BuildError> {
+async fn ensure_image_inner(
+    req: &BuildRequest<'_>,
+    warnings: &mut Vec<String>,
+) -> Result<BuildOutcome, BuildError> {
     let src = req.source;
     let install = req.install;
     let ep_dir = endpoint_state_dir(req.state_dir, &src.name);
@@ -165,10 +169,13 @@ async fn ensure_image_inner(req: &BuildRequest<'_>, warnings: &mut Vec<String>) 
     let _lock = BuildLock::acquire(&ep_dir.join(".lock"))?;
 
     // Inputs.
-    let maximalocal = std::fs::read_to_string(&src.maximalocal).map_err(io_err("cannot read", &src.maximalocal))?;
+    let maximalocal = std::fs::read_to_string(&src.maximalocal)
+        .map_err(io_err("cannot read", &src.maximalocal))?;
     let stackmaxima_path = src.stack_maxima_dir.join("stackmaxima.mac");
-    let stackmaxima = std::fs::read_to_string(&stackmaxima_path).map_err(io_err("cannot read", &stackmaxima_path))?;
-    let library_version = stack_library_version(&stackmaxima).map_err(|e| BuildError::new(e.to_string()))?;
+    let stackmaxima = std::fs::read_to_string(&stackmaxima_path)
+        .map_err(io_err("cannot read", &stackmaxima_path))?;
+    let library_version =
+        stack_library_version(&stackmaxima).map_err(|e| BuildError::new(e.to_string()))?;
 
     let rewritten = rewrite_maximalocal(
         &maximalocal,
@@ -193,15 +200,20 @@ async fn ensure_image_inner(req: &BuildRequest<'_>, warnings: &mut Vec<String>) 
     warnings.extend(library_warning);
 
     // Fingerprint: user sources plus everything we derived from them.
-    let identity = binary_identity(&install.binary).map_err(io_err("cannot stat", &install.binary))?;
-    let mut fp = fingerprint_endpoint_sources(src).map_err(|e| BuildError::new(format!("cannot read sources: {e}")))?;
+    let identity =
+        binary_identity(&install.binary).map_err(io_err("cannot stat", &install.binary))?;
+    let mut fp = fingerprint_endpoint_sources(src)
+        .map_err(|e| BuildError::new(format!("cannot read sources: {e}")))?;
     fp.component("rewrite-version", REWRITE_VERSION.to_string().as_bytes())
         .component("manifest-format", MANIFEST_FORMAT.to_string().as_bytes())
         .component("binary", install.binary.as_os_str().as_encoded_bytes())
         .component("binary-identity", identity.as_bytes())
         .component("maxima-version", install.version.as_str().as_bytes())
         .component("lisp", install.lisp.maxima_name().as_bytes())
-        .component("lisp-version", stable_lisp_version(&install.lisp_version).as_bytes())
+        .component(
+            "lisp-version",
+            stable_lisp_version(&install.lisp_version).as_bytes(),
+        )
         .component("core", rewritten.core.as_bytes())
         .component("libraries", libraries.join(",").as_bytes());
     let fingerprint = fp.finish().to_hex();
@@ -214,9 +226,20 @@ async fn ensure_image_inner(req: &BuildRequest<'_>, warnings: &mut Vec<String>) 
     }
 
     // Build.
-    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
     let image_dir = images_dir.join(format!("{}-{}", &fingerprint[..16], now.as_millis()));
-    let result = build_in(req, &image_dir, &rewritten.core, &libraries, &library_version, &fingerprint, now.as_secs()).await;
+    let result = build_in(
+        req,
+        &image_dir,
+        &rewritten.core,
+        &libraries,
+        &library_version,
+        &fingerprint,
+        now.as_secs(),
+    )
+    .await;
 
     match result {
         Ok(manifest) => {
@@ -268,14 +291,18 @@ async fn build_in(
     std::fs::write(&build_mac_path, &build_mac).map_err(io_err("cannot write", &build_mac_path))?;
 
     let image = image_dir.join(image_file_name(install.lisp));
-    let image_str = image.to_str().ok_or_else(|| BuildError::new("state_dir path is not valid UTF-8"))?;
+    let image_str = image
+        .to_str()
+        .ok_or_else(|| BuildError::new("state_dir path is not valid UTF-8"))?;
     let lisp_path = maxima_string(image_str); // same escaping rules as Lisp strings
     let save = match install.lisp {
         Lisp::Sbcl => format!(
             ":lisp (sb-ext:save-lisp-and-die {lisp_path} :toplevel #'cl-user::run :executable t)\n"
         ),
         Lisp::Gcl => format!(":lisp (si::save-system {lisp_path})\nquit();\n"),
-        Lisp::Clisp => format!(":lisp (ext:saveinitmem {lisp_path} :init-function #'user::run)\nquit();\n"),
+        Lisp::Clisp => {
+            format!(":lisp (ext:saveinitmem {lisp_path} :init-function #'user::run)\nquit();\n")
+        }
     };
     let script = format!(
         "load({})$\n{save}",
@@ -304,7 +331,10 @@ async fn build_in(
         log: Some(build_log.clone()),
     };
     if out.timed_out {
-        return Err(fail(format!("image build timed out after {:?}", req.build_timeout)));
+        return Err(fail(format!(
+            "image build timed out after {:?}",
+            req.build_timeout
+        )));
     }
     if out.oom_killed {
         return Err(fail("image build hit its memory limit".into()));
@@ -325,13 +355,22 @@ async fn build_in(
 
     let run_argv: Vec<String> = match install.lisp {
         Lisp::Sbcl => vec![image_str.to_string()],
-        Lisp::Gcl => vec![image_str.to_string(), "-eval".into(), "(cl-user::run)".into()],
+        Lisp::Gcl => vec![
+            image_str.to_string(),
+            "-eval".into(),
+            "(cl-user::run)".into(),
+        ],
         Lisp::Clisp => {
             let rt = install
                 .clisp_runtime
                 .as_ref()
                 .ok_or_else(|| BuildError::new("CLISP runtime unknown; re-probe the binary"))?;
-            vec![rt.display().to_string(), "-q".into(), "-M".into(), image_str.to_string()]
+            vec![
+                rt.display().to_string(),
+                "-q".into(),
+                "-M".into(),
+                image_str.to_string(),
+            ]
         }
     };
     let run_env = vec![("MAXIMA_USERDIR".to_string(), userdir.display().to_string())];
@@ -414,11 +453,16 @@ async fn smoke_test(
     let field = |key: &str| {
         out.output.lines().find_map(|l| {
             let rest = l.trim().trim_matches('"').strip_prefix("MPSMOKE|")?;
-            rest.strip_prefix(key)?.strip_prefix('|').map(|v| v.trim().to_string())
+            rest.strip_prefix(key)?
+                .strip_prefix('|')
+                .map(|v| v.trim().to_string())
         })
     };
     let Some(_) = field("DONE") else {
-        return Err(fail(format!("the image did not finish the test:\n{}", tail(&out.output, 15))));
+        return Err(fail(format!(
+            "the image did not finish the test:\n{}",
+            tail(&out.output, 15)
+        )));
     };
     let version = field("VERSION").unwrap_or_default();
     if version.parse::<MaximaVersion>().ok().as_ref() != Some(&req.install.version) {
@@ -434,7 +478,10 @@ async fn smoke_test(
         )));
     }
     let has_svg = std::fs::read_dir(&output)
-        .map(|rd| rd.flatten().any(|e| e.path().extension().is_some_and(|x| x == "svg")))
+        .map(|rd| {
+            rd.flatten()
+                .any(|e| e.path().extension().is_some_and(|x| x == "svg"))
+        })
         .unwrap_or(false);
     if !has_svg {
         return Err(fail(format!(
@@ -460,7 +507,9 @@ fn switch_current(ep_dir: &Path, image_dir: &Path) -> Result<(), BuildError> {
 /// Removes old images. Processes started from them keep working: Linux
 /// keeps unlinked files alive while they are open or mapped.
 fn remove_other_images(images_dir: &Path, keep: &Path) {
-    let Ok(rd) = std::fs::read_dir(images_dir) else { return };
+    let Ok(rd) = std::fs::read_dir(images_dir) else {
+        return;
+    };
     for e in rd.flatten() {
         let p = e.path();
         if p != keep && p.file_name().is_some_and(|n| n != "failed") {
@@ -501,10 +550,19 @@ mod tests {
 
     #[test]
     fn lisp_versions() {
-        assert_eq!(stable_lisp_version("2.49.95+ (2024-11-03) (built 3970883155) (memory 4005542616)"), "2.49.95+");
-        assert_eq!(stable_lisp_version("2.49.95+ (2024-11-03) (built on aisandbox0 [127.0.1.1])"), "2.49.95+");
+        assert_eq!(
+            stable_lisp_version("2.49.95+ (2024-11-03) (built 3970883155) (memory 4005542616)"),
+            "2.49.95+"
+        );
+        assert_eq!(
+            stable_lisp_version("2.49.95+ (2024-11-03) (built on aisandbox0 [127.0.1.1])"),
+            "2.49.95+"
+        );
         assert_eq!(stable_lisp_version("2.6.0.debian"), "2.6.0.debian");
-        assert_eq!(stable_lisp_version("GCL 2.6.14 git tag Version_2_6_15pre18"), "GCL 2.6.14 git tag Version_2_6_15pre18");
+        assert_eq!(
+            stable_lisp_version("GCL 2.6.14 git tag Version_2_6_15pre18"),
+            "GCL 2.6.14 git tag Version_2_6_15pre18"
+        );
     }
 
     #[test]
@@ -526,7 +584,10 @@ mod tests {
         std::fs::create_dir_all(&b).unwrap();
         switch_current(d.path(), &a).unwrap();
         switch_current(d.path(), &b).unwrap();
-        assert_eq!(std::fs::read_link(d.path().join("current")).unwrap(), Path::new("images/b"));
+        assert_eq!(
+            std::fs::read_link(d.path().join("current")).unwrap(),
+            Path::new("images/b")
+        );
         remove_other_images(&d.path().join("images"), &b);
         assert!(!a.exists() && b.exists());
     }

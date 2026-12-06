@@ -56,11 +56,19 @@ pub(crate) struct MountPlan {
 }
 
 fn check(r: c_int) -> io::Result<()> {
-    if r < 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
+    if r < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
 }
 
 fn check_l(r: libc::c_long) -> io::Result<()> {
-    if r < 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
+    if r < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
 }
 
 impl ChildPlan {
@@ -113,7 +121,13 @@ impl ChildPlan {
                 check(libc::setrlimit(*resource as _, &lim))?;
             }
             if self.no_new_privs {
-                check(libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1 as c_ulong, 0 as c_ulong, 0 as c_ulong, 0 as c_ulong))?;
+                check(libc::prctl(
+                    libc::PR_SET_NO_NEW_PRIVS,
+                    1 as c_ulong,
+                    0 as c_ulong,
+                    0 as c_ulong,
+                    0 as c_ulong,
+                ))?;
             }
             if let Some(filter) = &self.seccomp {
                 let prog = sock_fprog {

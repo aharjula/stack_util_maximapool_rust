@@ -73,9 +73,15 @@ pub fn passwd_overlap(first: u32, count: u32) -> Vec<(String, u32)> {
 
 /// Whether any process runs as `uid`, from `/proc/*/status`.
 pub fn uid_has_processes(uid: u32) -> bool {
-    let Ok(rd) = std::fs::read_dir("/proc") else { return false };
+    let Ok(rd) = std::fs::read_dir("/proc") else {
+        return false;
+    };
     rd.flatten()
-        .filter(|e| e.file_name().to_str().is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit())))
+        .filter(|e| {
+            e.file_name()
+                .to_str()
+                .is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit()))
+        })
         .any(|e| {
             std::fs::read_to_string(e.path().join("status")).is_ok_and(|s| {
                 s.lines()
@@ -96,7 +102,11 @@ mod tests {
         let b = p.acquire().unwrap();
         assert_eq!((a, b), (100, 101));
         p.release(a, true);
-        assert_eq!(p.acquire(), Some(102), "next uid, not the one just released");
+        assert_eq!(
+            p.acquire(),
+            Some(102),
+            "next uid, not the one just released"
+        );
         assert_eq!(p.acquire(), Some(100));
         assert_eq!(p.acquire(), None);
         p.release(b, false);

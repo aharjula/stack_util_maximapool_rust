@@ -83,8 +83,16 @@ impl CgroupManager {
             ));
         }
         mkdir(&supervisor)?;
-        write_file(&supervisor.join("cgroup.procs"), &std::process::id().to_string())
-            .map_err(|e| format!("cannot move into {}: {e} (is the cgroup delegated to this user?)", supervisor.display()))?;
+        write_file(
+            &supervisor.join("cgroup.procs"),
+            &std::process::id().to_string(),
+        )
+        .map_err(|e| {
+            format!(
+                "cannot move into {}: {e} (is the cgroup delegated to this user?)",
+                supervisor.display()
+            )
+        })?;
         write_file(&base.join("cgroup.subtree_control"), "+memory +pids")
             .map_err(|e| format!("cannot enable controllers in {}: {e}", base.display()))?;
         mkdir(&workers)?;
@@ -205,7 +213,10 @@ fn mkdir(p: &Path) -> Result<(), String> {
 }
 
 fn write_file(p: &Path, value: &str) -> std::io::Result<()> {
-    fs::OpenOptions::new().write(true).open(p)?.write_all(value.as_bytes())
+    fs::OpenOptions::new()
+        .write(true)
+        .open(p)?
+        .write_all(value.as_bytes())
 }
 
 fn read_key(p: &Path, key: &str) -> Option<u64> {

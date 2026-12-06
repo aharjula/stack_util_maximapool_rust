@@ -18,7 +18,9 @@ pub enum StackSourceError {
 /// The Maxima versions STACK supports, from the options of the
 /// `qtype_stack/maximaversion` select in `settings.php`, sorted ascending.
 /// The `default` option is ignored.
-pub fn supported_maxima_versions(settings_php: &str) -> Result<Vec<MaximaVersion>, StackSourceError> {
+pub fn supported_maxima_versions(
+    settings_php: &str,
+) -> Result<Vec<MaximaVersion>, StackSourceError> {
     let start = settings_php
         .find("'qtype_stack/maximaversion'")
         .or_else(|| settings_php.find("\"qtype_stack/maximaversion\""))
@@ -66,7 +68,8 @@ fn option_list(text: &str) -> Option<&str> {
                     if c == b'[' {
                         open = Some((i + 1, b'[', b']'));
                         depth = 1;
-                    } else if text[i..].len() >= 6 && text[i..i + 6].eq_ignore_ascii_case("array(") {
+                    } else if text[i..].len() >= 6 && text[i..i + 6].eq_ignore_ascii_case("array(")
+                    {
                         open = Some((i + 6, b'(', b')'));
                         depth = 1;
                         i += 6;
@@ -182,12 +185,18 @@ mod tests {
 
         let legacy = r#"new admin_setting_configselect('qtype_stack/maximaversion', 'a', 'b', null,
               array('5.25.1' => '5.25.1', 'default' => 'default'));"#;
-        assert_eq!(supported_maxima_versions(legacy).unwrap()[0].as_str(), "5.25.1");
+        assert_eq!(
+            supported_maxima_versions(legacy).unwrap()[0].as_str(),
+            "5.25.1"
+        );
     }
 
     #[test]
     fn missing() {
-        assert_eq!(supported_maxima_versions("<?php"), Err(StackSourceError::NoVersionSetting));
+        assert_eq!(
+            supported_maxima_versions("<?php"),
+            Err(StackSourceError::NoVersionSetting)
+        );
         assert_eq!(
             supported_maxima_versions("'qtype_stack/maximaversion', ['default' => 'default']"),
             Err(StackSourceError::NoVersions)

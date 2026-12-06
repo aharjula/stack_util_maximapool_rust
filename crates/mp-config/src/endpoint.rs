@@ -106,9 +106,16 @@ fn is_version_like(v: &str) -> bool {
 }
 
 fn is_supported_hash(h: &str) -> bool {
-    ["$argon2i$", "$argon2d$", "$argon2id$", "$2a$", "$2b$", "$2y$"]
-        .iter()
-        .any(|prefix| h.starts_with(prefix))
+    [
+        "$argon2i$",
+        "$argon2d$",
+        "$argon2id$",
+        "$2a$",
+        "$2b$",
+        "$2y$",
+    ]
+    .iter()
+    .any(|prefix| h.starts_with(prefix))
 }
 
 #[cfg(test)]
@@ -124,7 +131,10 @@ mod tests {
     #[test]
     fn missing_file_is_default() {
         let dir = tempfile::tempdir().unwrap();
-        assert_eq!(EndpointConfig::load_from_dir(dir.path()).unwrap(), EndpointConfig::default());
+        assert_eq!(
+            EndpointConfig::load_from_dir(dir.path()).unwrap(),
+            EndpointConfig::default()
+        );
     }
 
     #[test]

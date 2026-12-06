@@ -8,10 +8,10 @@
 //!
 //! Results are cached per binary, keyed by its path, mtime and size.
 
-use crate::process::{Confine, run_with_input, tail};
-use mp_sandbox::{Isolation, Profile};
 use crate::MaximaVersion;
+use crate::process::{Confine, run_with_input, tail};
 use mp_config::Lisp;
+use mp_sandbox::{Isolation, Profile};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::os::unix::fs::MetadataExt;
@@ -47,7 +47,12 @@ pub struct BinaryProbe {
 
 pub fn binary_identity(binary: &Path) -> std::io::Result<String> {
     let m = std::fs::metadata(binary)?;
-    Ok(format!("mtime={}.{} size={}", m.mtime(), m.mtime_nsec(), m.size()))
+    Ok(format!(
+        "mtime={}.{} size={}",
+        m.mtime(),
+        m.mtime_nsec(),
+        m.size()
+    ))
 }
 
 /// Probes one binary. `scratch_dir` is an empty directory used as
@@ -84,18 +89,23 @@ pub async fn probe_binary(
     let installs = match run_with_input(cmd, "", timeout, hook).await {
         Ok(out) if !out.timed_out => parse_list_avail(&out.output),
         Ok(_) => {
-            result.errors.push(format!("{} --list-avail timed out", binary.display()));
+            result
+                .errors
+                .push(format!("{} --list-avail timed out", binary.display()));
             return result;
         }
         Err(e) => {
-            result.errors.push(format!("cannot run {}: {e}", binary.display()));
+            result
+                .errors
+                .push(format!("cannot run {}: {e}", binary.display()));
             return result;
         }
     };
     if installs.is_empty() {
-        result
-            .errors
-            .push(format!("{} --list-avail listed no installations", binary.display()));
+        result.errors.push(format!(
+            "{} --list-avail listed no installations",
+            binary.display()
+        ));
         return result;
     }
 
@@ -158,15 +168,18 @@ async fn probe_install(
         .output
         .lines()
         .find_map(|l| l.trim().strip_prefix("MPPROBE|"))
-        .ok_or_else(|| format!("{what}: probe printed nothing usable:\n{}", tail(&out.output, 10)))?;
+        .ok_or_else(|| {
+            format!(
+                "{what}: probe printed nothing usable:\n{}",
+                tail(&out.output, 10)
+            )
+        })?;
     let fields: Vec<&str> = line.splitn(3, '|').map(str::trim).collect();
     let [reported, lisp_type, lisp_version] = fields[..] else {
         return Err(format!("{what}: malformed probe output '{line}'"));
     };
 
-    let reported: MaximaVersion = reported
-        .parse()
-        .map_err(|e| format!("{what}: {e}"))?;
+    let reported: MaximaVersion = reported.parse().map_err(|e| format!("{what}: {e}"))?;
     let listed: MaximaVersion = version.parse().map_err(|e| format!("{what}: {e}"))?;
     if reported != listed {
         return Err(format!("{what}: reports itself as Maxima {reported}"));
@@ -227,7 +240,10 @@ impl ProbeCache {
 
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
         let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, serde_json::to_vec_pretty(self).map_err(std::io::Error::other)?)?;
+        std::fs::write(
+            &tmp,
+            serde_json::to_vec_pretty(self).map_err(std::io::Error::other)?,
+        )?;
         std::fs::rename(tmp, path)
     }
 
@@ -317,12 +333,23 @@ esac
         )
         .unwrap();
         std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let p = probe_binary(&bin, d.path(), Duration::from_secs(10), &mp_sandbox::NoIsolation).await;
+        let p = probe_binary(
+            &bin,
+            d.path(),
+            Duration::from_secs(10),
+            &mp_sandbox::NoIsolation,
+        )
+        .await;
         assert_eq!(p.probes.len(), 1);
         assert_eq!(p.probes[0].lisp, Lisp::Sbcl);
         assert_eq!(p.probes[0].lisp_version, "2.4.2");
         assert_eq!(p.unsupported, [("5.47.0".into(), "ecl".into())]);
-        assert_eq!(p.errors.len(), 1, "version mismatch reported: {:?}", p.errors);
+        assert_eq!(
+            p.errors.len(),
+            1,
+            "version mismatch reported: {:?}",
+            p.errors
+        );
 
         // Failed probes are not cached.
         let cache_path = d.path().join("cache.json");

@@ -302,7 +302,9 @@ impl GlobalConfig {
             ));
         }
         if l.max_concurrent_builds == 0 {
-            return Err(invalid("limits.max_concurrent_builds must be at least 1".into()));
+            return Err(invalid(
+                "limits.max_concurrent_builds must be at least 1".into(),
+            ));
         }
         if l.worker_memory_max < ByteSize::mib(64) {
             return Err(invalid(format!(
@@ -313,13 +315,17 @@ impl GlobalConfig {
         let r = self.isolation.uid_range;
         if self.isolation.separate_uids {
             if r.count == 0 {
-                return Err(invalid("isolation.uid_range.count must be at least 1".into()));
+                return Err(invalid(
+                    "isolation.uid_range.count must be at least 1".into(),
+                ));
             }
             if r.first == 0 {
                 return Err(invalid("isolation.uid_range must not include uid 0".into()));
             }
             if r.first.checked_add(r.count).is_none() {
-                return Err(invalid("isolation.uid_range overflows the uid space".into()));
+                return Err(invalid(
+                    "isolation.uid_range overflows the uid space".into(),
+                ));
             }
         }
         if let Some(tls) = &self.tls

@@ -37,13 +37,19 @@ async fn unprivileged_layers() {
     iso.ipc_namespace = false;
     iso.uts_namespace = false;
     iso.net_namespace = false;
-    let sandbox = Sandbox::new(SandboxSettings::from_config(&cfg)).expect("unprivileged layers are always possible");
+    let sandbox = Sandbox::new(SandboxSettings::from_config(&cfg))
+        .expect("unprivileged layers are always possible");
     assert!(sandbox.active().seccomp && sandbox.active().rlimits);
     let d = scratch();
     sandbox.self_test(d.path()).await.unwrap();
     let report = conformance::run(&sandbox, d.path()).await;
     assert_no_failures(&report);
-    for name in ["seccomp", "no_new_privs", "rlimits", "rlimit_fsize_enforced"] {
+    for name in [
+        "seccomp",
+        "no_new_privs",
+        "rlimits",
+        "rlimit_fsize_enforced",
+    ] {
         let c = report.checks.iter().find(|c| c.name == name).unwrap();
         assert_eq!(c.outcome, Outcome::Pass, "{name}");
     }
@@ -73,5 +79,8 @@ fn missing_privileges_are_explained() {
         .err()
         .expect("defaults need privileges");
     let text = err.to_string();
-    assert!(text.contains("isolation.separate_uids") && text.contains("CAP_SYS_ADMIN"), "{text}");
+    assert!(
+        text.contains("isolation.separate_uids") && text.contains("CAP_SYS_ADMIN"),
+        "{text}"
+    );
 }

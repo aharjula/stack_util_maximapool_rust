@@ -45,6 +45,10 @@ impl Capabilities {
 
     /// The capabilities in `wanted` that are missing.
     pub fn missing(self, wanted: &[u32]) -> Vec<&'static str> {
-        wanted.iter().filter(|c| !self.has(**c)).map(|c| name(*c)).collect()
+        wanted
+            .iter()
+            .filter(|c| !self.has(**c))
+            .map(|c| name(*c))
+            .collect()
     }
 }

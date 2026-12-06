@@ -20,8 +20,8 @@ pub mod uids;
 
 use cgroup::{CgroupLimits, CgroupManager, WorkerCgroup};
 use child::{ChildPlan, MountPlan};
-use mp_config::global::IsolationConfig;
 use mp_config::GlobalConfig;
+use mp_config::global::IsolationConfig;
 use serde::Serialize;
 use std::ffi::CString;
 use std::os::unix::ffi::OsStrExt;
@@ -59,7 +59,12 @@ pub trait Isolation: Send + Sync {
     /// are the only directories it may write to; they are lent to the
     /// worker uid and taken back when the confinement is dropped. The first
     /// one becomes `HOME` and `TMPDIR`.
-    fn confine(&self, cmd: &mut Command, profile: &Profile, writable: &[PathBuf]) -> std::io::Result<Box<dyn Confinement>>;
+    fn confine(
+        &self,
+        cmd: &mut Command,
+        profile: &Profile,
+        writable: &[PathBuf],
+    ) -> std::io::Result<Box<dyn Confinement>>;
 }
 
 /// A confined process tree. Dropping it kills whatever is left, removes its
@@ -92,7 +97,12 @@ impl Confinement for Unconfined {
 }
 
 impl Isolation for NoIsolation {
-    fn confine(&self, cmd: &mut Command, _: &Profile, writable: &[PathBuf]) -> std::io::Result<Box<dyn Confinement>> {
+    fn confine(
+        &self,
+        cmd: &mut Command,
+        _: &Profile,
+        writable: &[PathBuf],
+    ) -> std::io::Result<Box<dyn Confinement>> {
         if let Some(home) = writable.first() {
             cmd.env("HOME", home).env("TMPDIR", home);
         }
@@ -274,7 +284,8 @@ impl Sandbox {
             }
         }
         if active.mount_namespace && !kernel_at_least(5, 12) {
-            problems.push("isolation.mount_namespace needs Linux 5.12 or newer (mount_setattr)".into());
+            problems
+                .push("isolation.mount_namespace needs Linux 5.12 or newer (mount_setattr)".into());
             active.mount_namespace = false;
         }
 
@@ -344,8 +355,13 @@ impl Sandbox {
         std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         let mut cmd = Command::new("/bin/sh");
         cmd.arg("-c").arg("exit 0").current_dir(&dir);
-        let guard = self.confine(&mut cmd, &Profile::Worker, std::slice::from_ref(&dir)).map_err(|e| e.to_string())?;
-        let status = cmd.status().await.map_err(|e| format!("cannot start a sandboxed process: {e}"))?;
+        let guard = self
+            .confine(&mut cmd, &Profile::Worker, std::slice::from_ref(&dir))
+            .map_err(|e| e.to_string())?;
+        let status = cmd
+            .status()
+            .await
+            .map_err(|e| format!("cannot start a sandboxed process: {e}"))?;
         drop(guard);
         let _ = std::fs::remove_dir_all(&dir);
         if status.success() {
@@ -357,7 +373,12 @@ impl Sandbox {
 }
 
 impl Isolation for Sandbox {
-    fn confine(&self, cmd: &mut Command, profile: &Profile, writable: &[PathBuf]) -> std::io::Result<Box<dyn Confinement>> {
+    fn confine(
+        &self,
+        cmd: &mut Command,
+        profile: &Profile,
+        writable: &[PathBuf],
+    ) -> std::io::Result<Box<dyn Confinement>> {
         let inner = &self.inner;
         let a = &inner.active;
         let limits = inner.settings.limits(profile);
@@ -374,9 +395,9 @@ impl Isolation for Sandbox {
             writable: writable.clone(),
         };
         if let Some(pool) = &inner.uids {
-            let uid = pool
-                .acquire()
-                .ok_or_else(|| std::io::Error::other("no free worker uid (isolation.uid_range is exhausted)"))?;
+            let uid = pool.acquire().ok_or_else(|| {
+                std::io::Error::other("no free worker uid (isolation.uid_range is exhausted)")
+            })?;
             lease.uid = Some(uid);
             for w in &writable {
                 chown_tree(w, uid, uid)?;
@@ -410,7 +431,10 @@ impl Isolation for Sandbox {
         plan.pid_namespace = a.pid_namespace;
         if a.mount_namespace {
             plan.mount = Some(MountPlan {
-                writable: writable.iter().map(|w| cstr(w)).collect::<std::io::Result<_>>()?,
+                writable: writable
+                    .iter()
+                    .map(|w| cstr(w))
+                    .collect::<std::io::Result<_>>()?,
                 mount_proc: a.pid_namespace,
             });
             if let Some(cwd) = cmd.as_std().get_current_dir() {
@@ -543,9 +567,13 @@ fn chown_tree(p: &Path, uid: u32, gid: u32) -> std::io::Result<()> {
 /// would stop worker uids from reaching their directories.
 pub fn untraversable_ancestors(path: &Path) -> Vec<PathBuf> {
     use std::os::unix::fs::PermissionsExt;
-    let Ok(abs) = std::path::absolute(path) else { return Vec::new() };
+    let Ok(abs) = std::path::absolute(path) else {
+        return Vec::new();
+    };
     abs.ancestors()
-        .filter(|a| std::fs::metadata(a).is_ok_and(|m| m.is_dir() && m.permissions().mode() & 0o001 == 0))
+        .filter(|a| {
+            std::fs::metadata(a).is_ok_and(|m| m.is_dir() && m.permissions().mode() & 0o001 == 0)
+        })
         .map(Path::to_path_buf)
         .collect()
 }
@@ -554,7 +582,10 @@ fn kernel_at_least(major: u32, minor: u32) -> bool {
     let Ok(release) = std::fs::read_to_string("/proc/sys/kernel/osrelease") else {
         return false;
     };
-    let mut it = release.trim().split(['.', '-']).map(|p| p.parse::<u32>().unwrap_or(0));
+    let mut it = release
+        .trim()
+        .split(['.', '-'])
+        .map(|p| p.parse::<u32>().unwrap_or(0));
     let (ma, mi) = (it.next().unwrap_or(0), it.next().unwrap_or(0));
     (ma, mi) >= (major, minor)
 }

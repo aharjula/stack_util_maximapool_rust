@@ -17,7 +17,11 @@ pub struct CheckSummary {
 
 impl CheckSummary {
     pub fn failed(&self) -> bool {
-        !self.errors.is_empty() || self.checks.iter().any(|c| matches!(c.outcome, Outcome::Fail(_)))
+        !self.errors.is_empty()
+            || self
+                .checks
+                .iter()
+                .any(|c| matches!(c.outcome, Outcome::Fail(_)))
     }
 }
 
@@ -36,7 +40,8 @@ pub async fn sandbox_check(cfg: &GlobalConfig) -> CheckSummary {
     let scratch = cfg.tmp_dir.join("sandbox-check");
     let _ = std::fs::remove_dir_all(&scratch);
     if let Err(e) = std::fs::create_dir_all(&scratch) {
-        s.errors.push(format!("cannot create {}: {e}", scratch.display()));
+        s.errors
+            .push(format!("cannot create {}: {e}", scratch.display()));
         return s;
     }
     if sandbox.active().separate_uids {
@@ -45,7 +50,11 @@ pub async fn sandbox_check(cfg: &GlobalConfig) -> CheckSummary {
             s.errors.push(format!(
                 "worker uids cannot reach tmp_dir {}: no 'x' permission for others on {}",
                 cfg.tmp_dir.display(),
-                blocked.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", ")
+                blocked
+                    .iter()
+                    .map(|p| p.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
             ));
             return s;
         }
@@ -67,9 +76,26 @@ pub fn print_text(s: &CheckSummary) {
         println!("error: {e}");
     }
     if !s.active_layers.is_empty() {
-        let on: Vec<&str> = s.active_layers.iter().filter(|(_, a)| *a).map(|(n, _)| *n).collect();
-        let off: Vec<&str> = s.active_layers.iter().filter(|(_, a)| !*a).map(|(n, _)| *n).collect();
-        println!("active layers: {}", if on.is_empty() { "none".into() } else { on.join(", ") });
+        let on: Vec<&str> = s
+            .active_layers
+            .iter()
+            .filter(|(_, a)| *a)
+            .map(|(n, _)| *n)
+            .collect();
+        let off: Vec<&str> = s
+            .active_layers
+            .iter()
+            .filter(|(_, a)| !*a)
+            .map(|(n, _)| *n)
+            .collect();
+        println!(
+            "active layers: {}",
+            if on.is_empty() {
+                "none".into()
+            } else {
+                on.join(", ")
+            }
+        );
         if !off.is_empty() {
             println!("inactive layers: {}", off.join(", "));
         }

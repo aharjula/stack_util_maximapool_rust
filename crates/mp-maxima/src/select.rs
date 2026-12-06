@@ -6,8 +6,8 @@
 //! decides, then the order in which binaries are configured. `endpoint.toml`
 //! can pin the version and/or the Lisp.
 
-use crate::probe::{BinaryProbe, Probe};
 use crate::MaximaVersion;
+use crate::probe::{BinaryProbe, Probe};
 use mp_config::EndpointConfig;
 use std::cmp::Reverse;
 
@@ -29,7 +29,11 @@ pub fn select_installation<'a>(
         ));
     }
 
-    let all: Vec<(usize, &Probe)> = binaries.iter().flat_map(|b| &b.probes).enumerate().collect();
+    let all: Vec<(usize, &Probe)> = binaries
+        .iter()
+        .flat_map(|b| &b.probes)
+        .enumerate()
+        .collect();
     let best = all
         .iter()
         .filter(|(_, p)| supported.contains(&p.version))
@@ -47,10 +51,16 @@ pub fn select_installation<'a>(
         .collect();
     for b in binaries {
         for (v, l) in &b.unsupported {
-            available.push(format!("{v} on {l} (unsupported Lisp, {})", b.binary.display()));
+            available.push(format!(
+                "{v} on {l} (unsupported Lisp, {})",
+                b.binary.display()
+            ));
         }
     }
-    let mut wanted = format!("a Maxima version supported by this STACK ({})", range(supported));
+    let mut wanted = format!(
+        "a Maxima version supported by this STACK ({})",
+        range(supported)
+    );
     if let Some(v) = &pinned_version {
         wanted = format!("Maxima {v}");
     }
@@ -96,7 +106,10 @@ mod tests {
         vec![
             BinaryProbe {
                 binary: "/a".into(),
-                probes: vec![probe("/a", "5.47.0", Lisp::Gcl), probe("/a", "5.47.0", Lisp::Clisp)],
+                probes: vec![
+                    probe("/a", "5.47.0", Lisp::Gcl),
+                    probe("/a", "5.47.0", Lisp::Clisp),
+                ],
                 unsupported: vec![("5.49.0".into(), "ecl".into())],
                 ..Default::default()
             },
@@ -113,7 +126,10 @@ mod tests {
     }
 
     fn supported() -> Vec<MaximaVersion> {
-        ["5.45.0", "5.46.0", "5.47.0", "5.48.0"].iter().map(|v| v.parse().unwrap()).collect()
+        ["5.45.0", "5.46.0", "5.47.0", "5.48.0"]
+            .iter()
+            .map(|v| v.parse().unwrap())
+            .collect()
     }
 
     #[test]
@@ -153,7 +169,10 @@ mod tests {
         let b = bins();
         let old: Vec<MaximaVersion> = vec!["5.40.0".parse().unwrap()];
         let e = select_installation(&b, &old, &EndpointConfig::default()).unwrap_err();
-        assert!(e.contains("5.40.0") && e.contains("5.50.0 on sbcl") && e.contains("ecl"), "{e}");
+        assert!(
+            e.contains("5.40.0") && e.contains("5.50.0 on sbcl") && e.contains("ecl"),
+            "{e}"
+        );
 
         let e = select_installation(&[], &old, &EndpointConfig::default()).unwrap_err();
         assert!(e.starts_with("no usable Maxima installation"), "{e}");

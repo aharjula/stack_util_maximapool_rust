@@ -68,9 +68,10 @@ pub fn resolve_with_path(cfg: &GlobalConfig, path_var: Option<&OsStr>) -> Binary
             None
         };
         match resolved {
-            Some(p) if found.contains(&p) => res
-                .warnings
-                .push(format!("Maxima binary {} is listed more than once", p.display())),
+            Some(p) if found.contains(&p) => res.warnings.push(format!(
+                "Maxima binary {} is listed more than once",
+                p.display()
+            )),
             Some(p) => found.push(p),
             None => res.errors.push(format!(
                 "configured Maxima binary {} does not exist or is not executable",
@@ -141,18 +142,28 @@ mod tests {
         let cfg = GlobalConfig {
             maxima: vec![
                 MaximaBinaryConfig { path: a.clone() },
-                MaximaBinaryConfig { path: d.path().join("nope") },
-                MaximaBinaryConfig { path: "maxima-5.47".into() },
+                MaximaBinaryConfig {
+                    path: d.path().join("nope"),
+                },
+                MaximaBinaryConfig {
+                    path: "maxima-5.47".into(),
+                },
             ],
             ..GlobalConfig::default()
         };
         let r = resolve_with_path(&cfg, Some(d.path().as_os_str()));
         assert_eq!(r.binaries, Some(MaximaBinaries::Configured(vec![a])));
         assert_eq!(r.errors.len(), 1);
-        assert_eq!(r.warnings.len(), 1, "duplicate warning only, no default warning");
+        assert_eq!(
+            r.warnings.len(),
+            1,
+            "duplicate warning only, no default warning"
+        );
 
         let cfg = GlobalConfig {
-            maxima: vec![MaximaBinaryConfig { path: d.path().join("nope") }],
+            maxima: vec![MaximaBinaryConfig {
+                path: d.path().join("nope"),
+            }],
             ..GlobalConfig::default()
         };
         let r = resolve_with_path(&cfg, Some(d.path().as_os_str()));
