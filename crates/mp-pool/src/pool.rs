@@ -144,6 +144,9 @@ pub struct EndpointStatus {
     pub startup_seconds: Option<f64>,
     pub startup_baseline_seconds: Option<f64>,
     pub worker_memory: Option<u64>,
+    /// Memory the endpoint's image holds apart from its workers (the fork
+    /// spawner's mother), as last measured.
+    pub image_memory: u64,
     pub spawned: u64,
     pub served: u64,
     pub last_spawn_error: Option<String>,
@@ -180,6 +183,8 @@ struct Ep<S: Spawner> {
     slow_streak: u32,
     last_startup_at: Option<Instant>,
     memory_ewma: Option<f64>,
+    /// The image's own memory (see [`Spawner::image_memory`]), as last sampled.
+    image_memory: u64,
     failures: u32,
     retry_at: Option<Instant>,
     last_error: Option<String>,
@@ -207,6 +212,7 @@ impl<S: Spawner> Ep<S> {
             slow_streak: 0,
             last_startup_at: None,
             memory_ewma: None,
+            image_memory: 0,
             failures: 0,
             retry_at: None,
             last_error: None,
@@ -600,6 +606,7 @@ impl<S: Spawner> Pool<S> {
                     startup_seconds: ep.startup_ewma,
                     startup_baseline_seconds: ep.baseline,
                     worker_memory: Some(ep.worker_memory(default_mem)),
+                    image_memory: ep.image_memory,
                     spawned: ep.spawned,
                     served: ep.served,
                     last_spawn_error: ep.last_error.clone(),
@@ -656,6 +663,10 @@ fn tick<S: Spawner>(shared: &Arc<Shared<S>>) -> bool {
             st.available = shared.memory.available();
             st.last_memory_sample = Some(now);
             for ep in st.eps.values_mut() {
+                ep.image_memory = match &ep.phase {
+                    Phase::Ready(image) => shared.spawner.image_memory(image),
+                    _ => 0,
+                };
                 for r in ep.ready.iter_mut() {
                     if let Some(m) = r.worker.memory_bytes() {
                         r.memory = Some(m);
@@ -697,7 +708,9 @@ fn tick<S: Spawner>(shared: &Arc<Shared<S>>) -> bool {
         let mut ready_mem = 0u64;
         let mut starting_mem = 0u64;
         let mut in_use = 0u64;
+        let mut image_mem = 0u64;
         for ep in st.eps.values() {
+            image_mem += ep.image_memory;
             let est = ep.worker_memory(default_mem);
             ready_mem += ep
                 .ready
@@ -712,10 +725,13 @@ fn tick<S: Spawner>(shared: &Arc<Shared<S>>) -> bool {
                 .available
                 .saturating_add(ready_mem)
                 .saturating_add(starting_mem)
-                .saturating_add(in_use);
+                .saturating_add(in_use)
+                .saturating_add(image_mem);
         }
         st.budget = (st.capacity as f64 * set.pooled_memory_share) as u64;
-        st.pooled = ready_mem + starting_mem;
+        // An image's own memory (a mother process) is pooled memory too:
+        // it exists only to keep workers ready.
+        st.pooled = ready_mem + starting_mem + image_mem;
         allocate(st, default_mem);
 
         // 5. Pressure.

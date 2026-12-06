@@ -51,6 +51,14 @@ pub trait Spawner: Send + Sync + 'static {
         endpoint: &str,
         image: &Self::Image,
     ) -> impl Future<Output = Result<Self::Worker, SpawnError>> + Send;
+
+    /// Memory (PSS, bytes) that an image holds by itself, apart from its
+    /// workers: for the fork spawner, the mother process. The pool counts
+    /// it as pooled memory, like a ready worker.
+    fn image_memory(&self, image: &Self::Image) -> u64 {
+        let _ = image;
+        0
+    }
 }
 
 /// A ready, single-use Maxima process. Dropping it kills it and cleans up.

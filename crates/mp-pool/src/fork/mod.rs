@@ -68,6 +68,8 @@ pub struct Mother {
     /// Where `mother.lisp` is written and the mother runs.
     dir: PathBuf,
     state: tokio::sync::Mutex<State>,
+    /// The running mother's pid, 0 when none: readable without the lock.
+    pid: std::sync::atomic::AtomicU32,
 }
 
 #[derive(Default)]
@@ -92,12 +94,23 @@ impl Mother {
             env: manifest.run_env.clone(),
             dir: dir.to_path_buf(),
             state: tokio::sync::Mutex::new(State::default()),
+            pid: std::sync::atomic::AtomicU32::new(0),
         }
     }
 
     /// The mother's pid, if it is running.
-    pub async fn pid(&self) -> Option<u32> {
-        self.state.lock().await.running.as_ref().map(|r| r.pid)
+    pub fn pid(&self) -> Option<u32> {
+        match self.pid.load(std::sync::atomic::Ordering::Relaxed) {
+            0 => None,
+            p => Some(p),
+        }
+    }
+
+    /// The mother's memory (PSS, bytes), 0 when it is not running. Its
+    /// workers' PSS already includes their share of the pages they have in
+    /// common with it; this is the rest.
+    pub fn memory_bytes(&self) -> u64 {
+        self.pid().and_then(crate::memory::pss).unwrap_or(0)
     }
 
     /// Forks a child that runs `plan` with `stdio`; returns its pid. The
@@ -121,6 +134,7 @@ impl Mother {
                         self.endpoint,
                         r.pid
                     );
+                    self.pid.store(r.pid, std::sync::atomic::Ordering::Relaxed);
                     state.running = Some(r);
                     state.failures = 0;
                     state.retry_at = None;
@@ -167,6 +181,7 @@ impl Mother {
             self.endpoint
         );
         state.running = None;
+        self.pid.store(0, std::sync::atomic::Ordering::Relaxed);
         Err(ForkError::Down(failure))
     }
 

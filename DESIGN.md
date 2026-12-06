@@ -517,7 +517,7 @@ Found while building it:
   - the mother holds exactly `CAP_SETUID`, `CAP_SETGID` and `CAP_SYS_ADMIN`, and the intermediate process stays the workers' parent;
   - GCL and CLISP endpoints fall back to exec; a timeout gives 416 and leaves no zombies; the stop is clean;
   - a forked worker uses about 8 MB PSS and 0.7–1.7 MB private memory.
-- **Open:** the mother's own memory is not yet counted in the pool's budget; the workers' PSS includes their share of it.
+- **The mother's memory is pooled memory.** `Spawner::image_memory` reports what an image holds apart from its workers, and for a forked image that is the mother's PSS. The pool samples it with the workers' memory and counts it in `pooled_memory` and in the capacity. Each worker's PSS already includes its share of the pages it has in common with the mother, so the sum counts every page once. With a pool of 3 on real Maxima, the fork pool held 56.6 MB, the mother's 15.4 MB included, against 68.9 MB for exec.
 
 ## 13. Workspace layout and testing (Q38)
 

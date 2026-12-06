@@ -297,6 +297,10 @@ impl Spawner for ExecSpawner {
         }
         self.spawn_exec(endpoint, &image.manifest).await
     }
+
+    fn image_memory(&self, image: &WorkerImage) -> u64 {
+        image.mother.as_ref().map_or(0, |m| m.memory_bytes())
+    }
 }
 
 impl Worker for ExecWorker {

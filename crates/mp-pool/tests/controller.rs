@@ -117,7 +117,14 @@ impl Spawner for Fake {
             state: s.clone(),
         })
     }
+
+    fn image_memory(&self, image: &String) -> u64 {
+        if image == "forked" { MOTHER_MEM } else { 0 }
+    }
 }
+
+/// What a "forked" image holds by itself, like a fork spawner's mother.
+const MOTHER_MEM: u64 = 200 * MIB;
 
 impl MemoryProbe for Fake {
     fn available(&self) -> u64 {
@@ -428,5 +435,23 @@ async fn calibration_waits_for_image_builds() {
     p.set_ready("b", "img".into(), None);
     wait(60.0).await;
     assert_eq!(p.status().parallel_limit, 6);
+    p.shutdown();
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_images_own_memory_counts_against_the_budget() {
+    // 1200 MiB in total, half of it for the pool: room for 6 workers, but
+    // the image's mother takes 200 MiB of that half, leaving room for 4.
+    let fake = Fake::new(100, Duration::from_secs(1), 100 * MIB, 1200 * MIB);
+    fake.0.external.store(MOTHER_MEM, Ordering::SeqCst);
+    let p = pool(&fake, settings(Calibration::Fixed(8), 8, 100 * MIB));
+    p.set_ready("a", "forked".into(), None);
+    wait(30.0).await;
+    let st = p.status();
+    let a = ep(&st, "a");
+    assert_eq!(a.image_memory, MOTHER_MEM);
+    assert_eq!(a.ready, 4, "{a:?}");
+    assert!(st.floors_unmet);
+    assert_eq!(st.pooled_memory, 4 * 100 * MIB + MOTHER_MEM);
     p.shutdown();
 }
