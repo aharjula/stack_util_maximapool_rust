@@ -59,7 +59,6 @@ PrivateDevices=yes
 ProtectKernelModules=yes
 ProtectKernelLogs=yes
 ProtectClock=yes
-ProtectHostname=yes
 RestrictRealtime=yes
 RestrictSUIDSGID=yes
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
@@ -67,6 +66,8 @@ RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 #   RestrictNamespaces=, SystemCallFilter=  (the server creates namespaces
 #                                            and mounts for each worker)
 #   ProtectControlGroups=, ProtectKernelTunables=  (cgroups must stay writable)
+#   ProtectHostname=        (blocks sethostname(), which every worker calls in
+#                            its own UTS namespace: workers fail with EPERM)
 #   LockPersonality=        (GCL re-executes itself with a new personality)
 #   MemoryDenyWriteExecute= (SBCL, GCL and CLISP generate code)
 

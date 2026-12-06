@@ -539,7 +539,7 @@ Implementation (M7), in `packaging/` (installation steps in its README):
   - `ExecReload=maximapool reload`, so `systemctl reload` fails if an endpoint fails.
   - `Delegate=yes`, `TasksMax=infinity`, and a bounding set of the 7 capabilities.
   - `StateDirectory` and `RuntimeDirectory` with mode 0711.
-  - Hardening that leaves the server's own sandboxing working: `ProtectSystem=strict`, `PrivateDevices`, `PrivateTmp` and others. The options it must not set (`RestrictNamespaces`, `SystemCallFilter`, `ProtectControlGroups`, `ProtectKernelTunables`, `LockPersonality`, `MemoryDenyWriteExecute`) are listed in the unit with the reasons.
+  - Hardening that leaves the server's own sandboxing working: `ProtectSystem=strict`, `PrivateDevices`, `PrivateTmp` and others. The options it must not set (`RestrictNamespaces`, `SystemCallFilter`, `ProtectControlGroups`, `ProtectKernelTunables`, `ProtectHostname`, `LockPersonality`, `MemoryDenyWriteExecute`) are listed in the unit with the reasons.
   - `systemd/maximapool.sysusers` creates the `maximapool-admin` group.
 - `docker/Dockerfile`, multi-stage on Debian 13:
   - The server is built with Debian's `rustc`, which keeps the 1.85 minimum honest.
@@ -561,10 +561,10 @@ Implementation (M7), in `packaging/` (installation steps in its README):
 7. systemd and Docker packaging.
 8. v1.1: SBCL fork spawner.
 
-Open items of milestone 7 (2026-12-06):
-- systemd unit: under the unit, the server starts with exactly its 7 capabilities. But every Maxima probe fails with EPERM during the worker sandbox setup; it works under `systemd-run --scope`.
-  - Suspected cause: `ProtectHostname=yes`, which may block `sethostname`.
-  - `sandbox-test/sandbox-diag.sh` (run with sudo) bisects the hardening settings. Then: fix the unit and re-run `sandbox-test/systemd-check.sh`.
-- The EPERM message does not say which sandbox step failed. Reporting the step from the forked child would make such failures diagnosable.
-- Docker: `packaging/docker/smoke-test.sh` has not passed yet. The image build reached Maxima's configure. GCL is now opt-in. The test now copies files in with `docker cp`, since the snap's dockerd cannot see `/opt`.
-- Not yet verified for real: the PID 1 init, the container cgroup remount, and the Docker flags table in `packaging/README.md`.
+Milestone 7 verification (2026-12-06):
+- **Docker image:** `packaging/docker/smoke-test.sh` passes in both modes. It checks the PID 1 init, the cgroup remount, every isolation layer with `--cap-add SYS_ADMIN --security-opt apparmor=unconfined`, the reduced mode, `status`, `reload`, a timeout with no zombies left, and a graceful stop.
+- **systemd unit:**
+  - With `User=root` and `NoNewPrivileges=yes` together, the server lost `CAP_SETUID`. `User=` is gone from the unit.
+  - `ProtectHostname=yes` made every worker fail with EPERM (`sandbox-test/sandbox-diag.sh` bisected it). It is gone too.
+  - Still to confirm: a full run of `sandbox-test/systemd-check.sh`.
+- **Open:** the EPERM message does not say which sandbox step failed. Reporting the step from the forked child would make such failures diagnosable.

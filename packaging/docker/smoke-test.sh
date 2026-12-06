@@ -101,7 +101,7 @@ check_mode() {
   if [ "$r" = 200 ] && grep -q "2" "$WORK/out"; then ok "request"; else bad "request: $r"; cat "$WORK/out"; fi
   # A timeout: the worker is killed; nothing may be left behind.
   r=$(curl -s -o /dev/null -w "%{http_code}" --data "input=a%3A0%24for%20i%3A1%20thru%2010%5E9%20do%20a%3Aa%2B1%3B&timeout=1000" "http://127.0.0.1:$PORT/stack")
-  echo "  timeout request: HTTP $r"
+  if [ "$r" = 416 ]; then ok "timeout (416)"; else bad "timeout request: HTTP $r, expected 416"; fi
   sleep 3
   local z
   z=$(docker exec mp-smoke sh -c 'grep -l "^State:.*Z" /proc/[0-9]*/status 2>/dev/null | wc -l')
