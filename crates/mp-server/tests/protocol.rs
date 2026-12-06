@@ -101,6 +101,7 @@ fn image_info() -> ImageInfo {
         built_at_unix: 0,
         build_seconds: 1.0,
         fingerprint: "f".into(),
+        spawner: "exec".into(),
     }
 }
 

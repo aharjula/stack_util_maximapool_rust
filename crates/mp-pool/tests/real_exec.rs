@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! The exec spawner and the pool against a real Maxima and STACK checkout.
+//! The exec and fork spawners and the pool against a real Maxima and STACK
+//! checkout.
 //!
 //! Ignored by default because the image build takes minutes. Run with
 //! `cargo test -p mp-pool --test real_exec -- --ignored --nocapture`.
+//! The fork spawner needs an SBCL image; on another Lisp it falls back to
+//! exec, which the fork test then reports and skips.
 //! `MP_TEST_MAXIMA` selects the binary (default: `maxima` from PATH) and
 //! `MP_TEST_STACK` the STACK source tree (default: ../moodle-qtype_stack).
 //! `MP_TEST_LISP` picks the Lisp where the binary has several.
@@ -33,6 +36,16 @@ fn req(input: &str, timeout_ms: u64) -> ExecRequest {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs a real Maxima and takes minutes"]
 async fn exec_spawner_and_pool() {
+    spawner_and_pool(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a real Maxima on SBCL and takes minutes"]
+async fn fork_spawner_and_pool() {
+    spawner_and_pool(true).await;
+}
+
+async fn spawner_and_pool(fork: bool) {
     let maxima = std::env::var_os("MP_TEST_MAXIMA")
         .map(PathBuf::from)
         .or_else(|| find_in_path("maxima", std::env::var_os("PATH").as_deref()))
@@ -99,10 +112,15 @@ async fn exec_spawner_and_pool() {
         Arc::new(mp_sandbox::NoIsolation),
         Duration::from_secs(60),
     );
+    let image = spawner.image("test", manifest.clone(), fork);
+    if fork && image.spawner() != "fork" {
+        eprintln!("skipped: the image runs on {}, not SBCL", manifest.lisp);
+        return;
+    }
 
     // A plain evaluation, with a plot.
     let t0 = Instant::now();
-    let w = spawner.spawn("test", &manifest).await.unwrap();
+    let w = spawner.spawn("test", &image).await.unwrap();
     eprintln!("startup {:?}, PSS {:?}", t0.elapsed(), w.memory_bytes());
     assert!(w.memory_bytes().is_some_and(|m| m > 1 << 20));
     let t0 = Instant::now();
@@ -129,7 +147,7 @@ async fn exec_spawner_and_pool() {
     );
 
     // A timeout keeps the partial output.
-    let w = spawner.spawn("test", &manifest).await.unwrap();
+    let w = spawner.spawn("test", &image).await.unwrap();
     let t0 = Instant::now();
     let r = w
         .execute(req(
@@ -148,20 +166,43 @@ async fn exec_spawner_and_pool() {
     assert!(r.output.contains("before"), "{}", r.output);
 
     // quit() ends the process early: completed, output so far.
-    let w = spawner.spawn("test", &manifest).await.unwrap();
+    let w = spawner.spawn("test", &image).await.unwrap();
     let r = w.execute(req("print(\"bye\")$ quit();", 10_000)).await;
     assert_eq!(r.status, ExecStatus::Completed);
     assert!(r.output.contains("bye"), "{}", r.output);
 
-    // Every per-process directory is gone.
+    // Every per-process directory is gone (the mother keeps its own).
     tokio::time::sleep(Duration::from_millis(200)).await;
-    assert_eq!(
-        std::fs::read_dir(&tmp)
+    let left: Vec<_> = std::fs::read_dir(&tmp)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.is_dir() && !p.ends_with("test-mother"))
+        .collect();
+    assert!(left.is_empty(), "{left:?}");
+
+    if fork {
+        // A mother that cannot start (its directory is blocked by a file):
+        // workers come from the exec spawner instead.
+        std::fs::write(tmp.join("blocked-mother"), "").unwrap();
+        let blocked = spawner.image("blocked", manifest.clone(), true);
+        for _ in 0..2 {
+            let w = spawner.spawn("blocked", &blocked).await.unwrap();
+            let r = w.execute(req("6*7;", 10_000)).await;
+            assert_eq!(r.status, ExecStatus::Completed);
+            assert!(r.output.contains("42"), "{}", r.output);
+        }
+        std::fs::remove_file(tmp.join("blocked-mother")).unwrap();
+
+        // Forked workers are children of the mother, not of this process,
+        // and are reaped by it: none may be left as zombies.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let zombies = std::fs::read_dir("/proc")
             .unwrap()
-            .filter(|e| e.as_ref().unwrap().path().is_dir())
-            .count(),
-        0
-    );
+            .filter_map(|e| std::fs::read_to_string(e.unwrap().path().join("stat")).ok())
+            .filter(|st| st.contains("(maxima-image) Z"))
+            .count();
+        assert_eq!(zombies, 0, "zombie workers left");
+    }
 
     // The pool around the real spawner, with a small floor.
     let settings = PoolSettings {
@@ -176,7 +217,7 @@ async fn exec_spawner_and_pool() {
         calibration_file: None,
     };
     let pool = Pool::new(spawner, Arc::new(SystemMemory::new()), settings);
-    pool.set_ready("test", manifest, None);
+    pool.set_ready("test", image, None);
     let t0 = Instant::now();
     let mut handles = Vec::new();
     for i in 0..8 {
@@ -197,6 +238,28 @@ async fn exec_spawner_and_pool() {
     }
     eprintln!("8 requests through the pool in {:?}", t0.elapsed());
     tokio::time::sleep(Duration::from_secs(5)).await;
+    // Each Maxima process's memory, for comparing the spawners.
+    for e in std::fs::read_dir("/proc").unwrap().flatten() {
+        let p = e.path();
+        let is_maxima = std::fs::read_to_string(p.join("stat"))
+            .is_ok_and(|st| st.contains("(maxima-image) S") || st.contains("(maxima-image) R"));
+        if !is_maxima {
+            continue;
+        }
+        let Ok(rollup) = std::fs::read_to_string(p.join("smaps_rollup")) else {
+            continue;
+        };
+        let fields: Vec<String> = rollup
+            .lines()
+            .filter(|l| {
+                ["Rss:", "Pss:", "Private_Dirty:", "Shared_Dirty:"]
+                    .iter()
+                    .any(|k| l.starts_with(k))
+            })
+            .map(|l| l.split_whitespace().take(2).collect::<Vec<_>>().join(" "))
+            .collect();
+        eprintln!("{}: {}", p.display(), fields.join(", "));
+    }
     let st = pool.status();
     eprintln!("{}", serde_json::to_string_pretty(&st).unwrap());
     assert!(st.endpoints[0].ready >= 3);

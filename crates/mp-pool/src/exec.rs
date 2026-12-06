@@ -12,17 +12,19 @@
 //!   the run ends when the nonce appears or the process exits.
 //! * Afterwards the process tree is killed and the directory removed.
 
+use crate::fork::{ChildStdio, ForkError, Mother};
 use crate::spawner::{ExecRequest, ExecResult, ExecStatus, SpawnError, Spawner, Worker};
 use mp_maxima::image::Manifest;
 use mp_maxima::process::maxima_string;
 use mp_sandbox::{Confinement, Isolation, Profile};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
-use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::process::{Child, Command};
 
 /// Upper bound on collected output and plot files, against runaway output.
 const MAX_OUTPUT_BYTES: usize = 64 << 20;
@@ -44,35 +46,51 @@ impl ExecSpawner {
             counter: AtomicU64::new(0),
         }
     }
-}
 
-pub struct ExecWorker {
-    child: Child,
-    stdin: Option<ChildStdin>,
-    stdout: ChildStdout,
-    /// Bytes read past the startup nonce, which belong to the request.
-    pending: Vec<u8>,
-    dir: PathBuf,
-    confinement: Option<Box<dyn Confinement>>,
-}
+    /// The image workers of `endpoint` start from. With `fork`, and if the
+    /// image runs on SBCL, workers are forked from a mother process (DESIGN
+    /// §12); otherwise each is a fresh exec of the image.
+    pub fn image(&self, endpoint: &str, manifest: Manifest, fork: bool) -> WorkerImage {
+        let fork = fork
+            && {
+                let sbcl = manifest.lisp == mp_config::Lisp::Sbcl;
+                if !sbcl {
+                    tracing::info!(
+                        "endpoint {endpoint}: the fork spawner needs SBCL, this image runs on {}; using the exec spawner",
+                        manifest.lisp
+                    );
+                }
+                sbcl
+            };
+        let mother = fork.then(|| {
+            Arc::new(Mother::new(
+                endpoint,
+                &manifest,
+                &self.tmp_dir.join(format!("{endpoint}-mother")),
+            ))
+        });
+        WorkerImage { manifest, mother }
+    }
 
-impl Spawner for ExecSpawner {
-    type Image = Manifest;
-    type Worker = ExecWorker;
-
-    async fn spawn(&self, endpoint: &str, image: &Manifest) -> Result<ExecWorker, SpawnError> {
+    /// A fresh `<tmp_dir>/<endpoint>-<pid>-<n>/{work,output}`, removed
+    /// again unless the guard is disarmed.
+    fn worker_dir(&self, endpoint: &str) -> Result<DirGuard, SpawnError> {
         let n = self.counter.fetch_add(1, Ordering::Relaxed);
         let dir = self
             .tmp_dir
             .join(format!("{endpoint}-{}-{n}", std::process::id()));
-        let work = dir.join("work");
-        let output = dir.join("output");
-        let err = |what: &str, e: &dyn std::fmt::Display| SpawnError(format!("{what}: {e}"));
-        for d in [&work, &output] {
-            std::fs::create_dir_all(d)
-                .map_err(|e| err(&format!("cannot create {}", d.display()), &e))?;
+        let guard = DirGuard(Some(dir.clone()));
+        for d in [dir.join("work"), dir.join("output")] {
+            std::fs::create_dir_all(&d)
+                .map_err(|e| SpawnError(format!("cannot create {}: {e}", d.display())))?;
         }
-        let cleanup_dir = DirGuard(Some(dir.clone()));
+        Ok(guard)
+    }
+
+    async fn spawn_exec(&self, endpoint: &str, image: &Manifest) -> Result<ExecWorker, SpawnError> {
+        let cleanup_dir = self.worker_dir(endpoint)?;
+        let dir = cleanup_dir.path().to_path_buf();
+        let err = |what: &str, e: &dyn std::fmt::Display| SpawnError(format!("{what}: {e}"));
 
         let (program, args) = image
             .run_argv
@@ -100,9 +118,70 @@ impl Spawner for ExecSpawner {
                 &confinement.spawn_error(e),
             )
         })?;
-        let mut stdin = child.stdin.take().expect("piped stdin");
-        let mut stdout = child.stdout.take().expect("piped stdout");
+        let stdin = child.stdin.take().expect("piped stdin");
+        let stdout = child.stdout.take().expect("piped stdout");
+        let worker = ExecWorker {
+            process: Process::Exec(child),
+            stdin: Some(Box::new(stdin)),
+            stdout: Box::new(stdout),
+            pending: Vec::new(),
+            dir: cleanup_dir.disarm(),
+            confinement: Some(confinement),
+        };
+        self.make_ready(worker).await
+    }
 
+    async fn spawn_forked(
+        &self,
+        endpoint: &str,
+        mother: &Mother,
+    ) -> Result<ExecWorker, ForkFailure> {
+        let cleanup_dir = self.worker_dir(endpoint)?;
+        let dir = cleanup_dir.path().to_path_buf();
+        let (confinement, plan) = self
+            .isolation
+            .confine_fork(&Profile::Worker, std::slice::from_ref(&dir), &dir)
+            .map_err(|e| SpawnError(format!("cannot confine the worker: {e}")))?;
+        let io_err = |what: &str, e: std::io::Error| SpawnError(format!("{what}: {e}"));
+        let (stdin_r, stdin_w) = pipe().map_err(|e| io_err("pipe", e))?;
+        let (stdout_r, stdout_w) = pipe().map_err(|e| io_err("pipe", e))?;
+        let pid = mother
+            .fork(
+                plan,
+                ChildStdio {
+                    stdin: stdin_r,
+                    stdout: stdout_w,
+                },
+            )
+            .await
+            .map_err(|e| match e {
+                ForkError::Down(_) => ForkFailure::Down,
+                refused @ ForkError::Refused(_) => {
+                    ForkFailure::Failed(SpawnError(refused.to_string()))
+                }
+            })?;
+        // Opened right away: from now on signals reach this process, even
+        // after its pid is reused.
+        let pidfd = pidfd_open(pid);
+        let stdin = tokio::net::unix::pipe::Sender::from_owned_fd(stdin_w)
+            .map_err(|e| io_err("stdin pipe", e))?;
+        let stdout = tokio::net::unix::pipe::Receiver::from_owned_fd(stdout_r)
+            .map_err(|e| io_err("stdout pipe", e))?;
+        let worker = ExecWorker {
+            process: Process::Forked { pid, pidfd },
+            stdin: Some(Box::new(stdin)),
+            stdout: Box::new(stdout),
+            pending: Vec::new(),
+            dir: cleanup_dir.disarm(),
+            confinement: Some(confinement),
+        };
+        Ok(self.make_ready(worker).await?)
+    }
+
+    /// Sends the per-process setup and waits for the startup nonce.
+    async fn make_ready(&self, mut worker: ExecWorker) -> Result<ExecWorker, SpawnError> {
+        let work = worker.dir.join("work");
+        let output = worker.dir.join("output");
         let nonce = crate::nonce();
         let setup = format!(
             "{}{}",
@@ -110,37 +189,109 @@ impl Spawner for ExecSpawner {
             print_nonce(&nonce)
         );
         let mut out = Vec::new();
+        let stdin = worker.stdin.as_mut().expect("unused worker");
+        let stdout = &mut worker.stdout;
         let ready = async {
             stdin.write_all(setup.as_bytes()).await?;
             stdin.flush().await?;
-            read_until(&mut stdout, &mut out, nonce.as_bytes(), MAX_OUTPUT_BYTES).await
+            read_until(stdout, &mut out, nonce.as_bytes(), MAX_OUTPUT_BYTES).await
         };
-        let pending = match tokio::time::timeout(self.startup_timeout, ready).await {
-            Ok(Ok(Found::Marker(after))) => after,
-            Ok(Ok(Found::Eof)) => {
-                return Err(SpawnError(format!(
-                    "the worker exited during startup: {}",
-                    tail(&out)
-                )));
+        let confinement = worker.confinement.as_ref().expect("confined");
+        match tokio::time::timeout(self.startup_timeout, ready).await {
+            Ok(Ok(Found::Marker(after))) => {
+                worker.pending = after;
+                Ok(worker)
             }
-            Ok(Err(e)) => return Err(err("worker startup failed", &e)),
+            Ok(Ok(Found::Eof)) => Err(SpawnError(match confinement.failed_step() {
+                Some(step) => format!("sandbox step failed: {step}"),
+                None => format!("the worker exited during startup: {}", tail(&out)),
+            })),
+            Ok(Err(e)) => Err(SpawnError(match confinement.failed_step() {
+                Some(step) => format!("sandbox step failed: {step}"),
+                None => format!("worker startup failed: {e}"),
+            })),
             Err(_) => {
                 confinement.kill();
-                return Err(SpawnError(format!(
+                Err(SpawnError(format!(
                     "the worker was not ready within {:?}",
                     self.startup_timeout
-                )));
+                )))
             }
-        };
-        let dir = cleanup_dir.disarm();
-        Ok(ExecWorker {
-            child,
-            stdin: Some(stdin),
-            stdout,
-            pending,
-            dir,
-            confinement: Some(confinement),
-        })
+        }
+    }
+}
+
+/// What workers of one endpoint start from.
+pub struct WorkerImage {
+    pub manifest: Manifest,
+    /// Set when the fork spawner is used; dropped (and so stopped) with the
+    /// image.
+    mother: Option<Arc<Mother>>,
+}
+
+impl WorkerImage {
+    /// "fork" or "exec".
+    pub fn spawner(&self) -> &'static str {
+        if self.mother.is_some() {
+            "fork"
+        } else {
+            "exec"
+        }
+    }
+}
+
+enum ForkFailure {
+    /// The mother is not available: use the exec spawner.
+    Down,
+    Failed(SpawnError),
+}
+
+impl From<SpawnError> for ForkFailure {
+    fn from(e: SpawnError) -> Self {
+        ForkFailure::Failed(e)
+    }
+}
+
+enum Process {
+    /// Our own child.
+    Exec(Child),
+    /// A child of the mother; the pidfd is absent if it was gone already.
+    Forked { pid: u32, pidfd: Option<OwnedFd> },
+}
+
+pub struct ExecWorker {
+    process: Process,
+    stdin: Option<Box<dyn AsyncWrite + Send + Unpin>>,
+    stdout: Box<dyn AsyncRead + Send + Unpin>,
+    /// Bytes read past the startup nonce, which belong to the request.
+    pending: Vec<u8>,
+    dir: PathBuf,
+    confinement: Option<Box<dyn Confinement>>,
+}
+
+impl ExecWorker {
+    fn pid(&self) -> Option<u32> {
+        match &self.process {
+            Process::Exec(c) => c.id(),
+            Process::Forked { pid, .. } => Some(*pid),
+        }
+    }
+}
+
+impl Spawner for ExecSpawner {
+    type Image = WorkerImage;
+    type Worker = ExecWorker;
+
+    async fn spawn(&self, endpoint: &str, image: &WorkerImage) -> Result<ExecWorker, SpawnError> {
+        if let Some(mother) = &image.mother {
+            match self.spawn_forked(endpoint, mother).await {
+                Ok(w) => return Ok(w),
+                Err(ForkFailure::Failed(e)) => return Err(e),
+                // The mother has said why; fall back to exec.
+                Err(ForkFailure::Down) => {}
+            }
+        }
+        self.spawn_exec(endpoint, &image.manifest).await
     }
 }
 
@@ -212,29 +363,57 @@ impl Worker for ExecWorker {
     fn memory_bytes(&self) -> Option<u64> {
         match self.confinement.as_ref().and_then(|c| c.cgroup()) {
             Some(cg) => crate::memory::cgroup_pss(cg),
-            None => self.child.id().and_then(crate::memory::pss),
+            None => self.pid().and_then(crate::memory::pss),
         }
     }
 }
 
 impl Drop for ExecWorker {
     fn drop(&mut self) {
-        let _ = self.child.start_kill();
-        if let Some(pgid) = self.child.id().and_then(|p| i32::try_from(p).ok()) {
-            // SAFETY: killpg has no memory-safety preconditions.
-            unsafe {
-                libc::killpg(pgid, libc::SIGKILL);
-            }
-        }
-        if let Some(c) = &self.confinement {
-            c.kill();
-        }
-        // Reap our child before the confinement is released: until then it
-        // is a zombie that still carries the worker uid, and the sandbox
-        // would see the uid as busy.
         let deadline = std::time::Instant::now() + Duration::from_secs(2);
-        while matches!(self.child.try_wait(), Ok(None)) && std::time::Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(2));
+        match &mut self.process {
+            Process::Exec(child) => {
+                let _ = child.start_kill();
+                if let Some(pgid) = child.id().and_then(|p| i32::try_from(p).ok()) {
+                    // SAFETY: killpg has no memory-safety preconditions.
+                    unsafe {
+                        libc::killpg(pgid, libc::SIGKILL);
+                    }
+                }
+                if let Some(c) = &self.confinement {
+                    c.kill();
+                }
+                // Reap our child before the confinement is released: until
+                // then it is a zombie that still carries the worker uid, and
+                // the sandbox would see the uid as busy.
+                while matches!(child.try_wait(), Ok(None)) && std::time::Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            }
+            Process::Forked { pid, pidfd } => {
+                if let Some(fd) = pidfd {
+                    // While it runs, its pid (and so its process group, of
+                    // which it is the leader) cannot have been reused.
+                    if !exited(fd) {
+                        if let Ok(pgid) = i32::try_from(*pid) {
+                            // SAFETY: killpg has no memory-safety preconditions.
+                            unsafe {
+                                libc::killpg(pgid, libc::SIGKILL);
+                            }
+                        }
+                    }
+                    pidfd_kill(fd);
+                }
+                if let Some(c) = &self.confinement {
+                    c.kill();
+                }
+                // The mother reaps it; wait until it has exited.
+                if let Some(fd) = pidfd {
+                    while !exited(fd) && std::time::Instant::now() < deadline {
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                }
+            }
         }
         // Dropping the confinement kills the rest and hands the directory
         // back; then it can be removed.
@@ -243,10 +422,56 @@ impl Drop for ExecWorker {
     }
 }
 
+fn pipe() -> std::io::Result<(OwnedFd, OwnedFd)> {
+    let mut fds = [0 as libc::c_int; 2];
+    // SAFETY: pipe2 fills both descriptors, which we then own.
+    unsafe {
+        if libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok((OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])))
+    }
+}
+
+fn pidfd_open(pid: u32) -> Option<OwnedFd> {
+    // SAFETY: pidfd_open returns a new descriptor or -1.
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::pid_t, 0) };
+    // SAFETY: a fresh descriptor that we own.
+    (fd >= 0).then(|| unsafe { OwnedFd::from_raw_fd(fd as RawFd) })
+}
+
+fn pidfd_kill(fd: &OwnedFd) {
+    // SAFETY: a signal through a descriptor we own.
+    unsafe {
+        libc::syscall(
+            libc::SYS_pidfd_send_signal,
+            fd.as_raw_fd(),
+            libc::SIGKILL,
+            std::ptr::null::<libc::siginfo_t>(),
+            0,
+        );
+    }
+}
+
+/// Whether the process has exited (a pidfd becomes readable then).
+fn exited(fd: &OwnedFd) -> bool {
+    let mut p = libc::pollfd {
+        fd: fd.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: poll on one pollfd that we own.
+    unsafe { libc::poll(&mut p, 1, 0) > 0 }
+}
+
 /// Removes a directory unless disarmed.
 struct DirGuard(Option<PathBuf>);
 
 impl DirGuard {
+    fn path(&self) -> &Path {
+        self.0.as_deref().expect("armed")
+    }
+
     fn disarm(mut self) -> PathBuf {
         self.0.take().expect("armed")
     }

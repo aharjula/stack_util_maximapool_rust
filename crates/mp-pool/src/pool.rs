@@ -383,6 +383,11 @@ fn drop_workers<W: Send + 'static>(victims: Vec<W>) {
 }
 
 impl<S: Spawner> Pool<S> {
+    /// The spawner the pool starts workers with.
+    pub fn spawner(&self) -> &S {
+        &self.shared.spawner
+    }
+
     pub fn new(spawner: S, memory: Arc<dyn MemoryProbe>, settings: PoolSettings) -> Self {
         let (limit, calib) = match settings.calibration {
             Calibration::Fixed(l) => (l.max(1), Calib::Done),

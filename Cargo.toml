@@ -31,7 +31,7 @@ clap = { version = "4", features = ["derive"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 tempfile = "3"
-tokio = { version = "1", features = ["process", "time", "io-util", "rt-multi-thread", "macros", "fs", "sync"] }
+tokio = { version = "1.54", features = ["process", "time", "io-util", "rt-multi-thread", "macros", "fs", "sync", "net"] }
 libc = "0.2"
 stack_maxima_parser = "0.1.11"
 axum = "0.8"

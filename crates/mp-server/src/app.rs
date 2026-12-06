@@ -18,6 +18,8 @@ pub struct EndpointInfo {
     pub max_request_timeout: Duration,
     /// The endpoint's own floor (`endpoint.toml`); `None` uses the default.
     pub floor: Option<u32>,
+    /// The spawner the configuration asks for.
+    pub spawner: mp_config::global::SpawnerKind,
     pub image: Option<ImageInfo>,
     pub building_since_unix: Option<u64>,
     pub error: Option<String>,
@@ -35,6 +37,9 @@ pub struct ImageInfo {
     pub built_at_unix: u64,
     pub build_seconds: f64,
     pub fingerprint: String,
+    /// The spawner in use: "fork" or "exec" (also when "fork" was asked for
+    /// but the image does not run on SBCL).
+    pub spawner: String,
 }
 
 impl From<&mp_maxima::image::Manifest> for ImageInfo {
@@ -48,6 +53,7 @@ impl From<&mp_maxima::image::Manifest> for ImageInfo {
             built_at_unix: m.built_at_unix,
             build_seconds: m.build_seconds,
             fingerprint: m.fingerprint.clone(),
+            spawner: "exec".into(),
         }
     }
 }

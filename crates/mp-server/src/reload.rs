@@ -204,7 +204,10 @@ pub fn classify(
     let Some(current) = current else {
         return Action::Build { added: true };
     };
+    // A different spawner needs a new pool image too; the built image on
+    // disk is reused.
     let serving = current.error.is_none()
+        && current.spawner == desired.spawner
         && current
             .image
             .as_ref()
@@ -235,6 +238,7 @@ fn desired_info(ep: &DiscoveredEndpoint, cfg: &GlobalConfig) -> Result<EndpointI
             .max_request_timeout
             .unwrap_or(cfg.limits.max_request_timeout),
         floor: src.config.floor,
+        spawner: src.config.spawner.unwrap_or(cfg.pool.spawner),
         warnings: ep.warnings.clone(),
         ..EndpointInfo::default()
     })
@@ -575,6 +579,7 @@ impl Server {
             let builder = Arc::new(builder);
             let permits = Arc::new(Semaphore::new(cfg.limits.max_concurrent_builds as usize));
             let mut tasks = tokio::task::JoinSet::new();
+            let default_spawner = cfg.pool.spawner;
             for ep in to_build {
                 let (app, builder, permits, sink) =
                     (app.clone(), builder.clone(), permits.clone(), sink.clone());
@@ -596,8 +601,20 @@ impl Server {
                                 maxima_version: m.maxima_version.to_string(),
                                 lisp: m.lisp.to_string(),
                             });
-                            let info = ImageInfo::from(&m);
-                            app.endpoint_ready(&ep.name, m, info, floor, report.warnings);
+                            let spawner = ep
+                                .outcome
+                                .as_ref()
+                                .ok()
+                                .and_then(|s| s.config.spawner)
+                                .unwrap_or(default_spawner);
+                            let mut info = ImageInfo::from(&m);
+                            let image = app.pool.spawner().image(
+                                &ep.name,
+                                m,
+                                spawner == mp_config::global::SpawnerKind::Fork,
+                            );
+                            info.spawner = image.spawner().to_string();
+                            app.endpoint_ready(&ep.name, image, info, floor, report.warnings);
                             (ep.name, true)
                         }
                         None => {
@@ -657,6 +674,7 @@ mod tests {
                 built_at_unix: 0,
                 build_seconds: 0.0,
                 fingerprint: f.into(),
+                spawner: "exec".into(),
             }),
             ..EndpointInfo::default()
         }
@@ -693,6 +711,13 @@ mod tests {
             classify(Some(&failed), Some(&desired), Ok("a")),
             Action::Build { added: false },
             "a failed endpoint is retried"
+        );
+        let mut fork = desired.clone();
+        fork.spawner = mp_config::global::SpawnerKind::Fork;
+        assert_eq!(
+            classify(Some(&info(Some("a"))), Some(&fork), Ok("a")),
+            Action::Build { added: false },
+            "another spawner needs a new pool image"
         );
         let mut floor = desired.clone();
         floor.floor = Some(5);

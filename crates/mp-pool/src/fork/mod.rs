@@ -1,0 +1,491 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! The SBCL fork spawner's mother: one per endpoint image (DESIGN §12).
+//!
+//! The mother is the endpoint's saved image, started with a
+//! `SOCK_SEQPACKET` socket as descriptor 3, which then runs `mother.lisp`.
+//! Each request is one message: the child's sandbox plan as an
+//! s-expression, with its descriptors attached (`SCM_RIGHTS`). The mother
+//! forks and answers with the child's pid; the child applies the plan and
+//! carries on as a worker that waits for input, like a freshly started
+//! image.
+//!
+//! A mother is started on first use and stopped when its image is dropped.
+//! If it cannot be started or stops answering, [`Mother::fork`] reports it
+//! as [`ForkError::Down`] and the caller falls back to the exec spawner; a
+//! new start is tried after a backoff.
+
+use mp_maxima::image::Manifest;
+use mp_maxima::process::maxima_string;
+use mp_sandbox::ForkPlan;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::{Duration, Instant};
+use tokio::io::unix::AsyncFd;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::process::{Child, Command};
+
+/// The Lisp side, built into the binary.
+pub const MOTHER_LISP: &str = include_str!("mother.lisp");
+
+/// How long a started mother may take to load and report ready.
+const START_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long a fork request may take.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_BACKOFF: Duration = Duration::from_secs(60);
+
+/// The capabilities the mother keeps (bits 0–31): CAP_DAC_OVERRIDE (to enter
+/// the worker's directory before dropping to its uid), CAP_SETGID,
+/// CAP_SETUID and CAP_SYS_ADMIN (namespaces, mounts, hostname).
+const MOTHER_CAPABILITIES: u32 = (1 << 1) | (1 << 6) | (1 << 7) | (1 << 21);
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ForkError {
+    /// The mother is not available; the exec spawner should be used.
+    #[error("the fork spawner's mother is not available: {0}")]
+    Down(String),
+    /// The mother refused this request (it is still up).
+    #[error("the mother could not fork: {0}")]
+    Refused(String),
+}
+
+/// A request's stdio for the child: its stdin read end and stdout write end.
+pub struct ChildStdio {
+    pub stdin: OwnedFd,
+    pub stdout: OwnedFd,
+}
+
+pub struct Mother {
+    endpoint: String,
+    argv: Vec<String>,
+    env: Vec<(String, String)>,
+    /// Where `mother.lisp` is written and the mother runs.
+    dir: PathBuf,
+    state: tokio::sync::Mutex<State>,
+}
+
+#[derive(Default)]
+struct State {
+    running: Option<Running>,
+    failures: u32,
+    retry_at: Option<Instant>,
+}
+
+struct Running {
+    /// Kept so that dropping the mother kills it.
+    _process: Child,
+    socket: AsyncFd<OwnedFd>,
+    pid: u32,
+}
+
+impl Mother {
+    pub fn new(endpoint: &str, manifest: &Manifest, dir: &Path) -> Mother {
+        Mother {
+            endpoint: endpoint.to_string(),
+            argv: manifest.run_argv.clone(),
+            env: manifest.run_env.clone(),
+            dir: dir.to_path_buf(),
+            state: tokio::sync::Mutex::new(State::default()),
+        }
+    }
+
+    /// The mother's pid, if it is running.
+    pub async fn pid(&self) -> Option<u32> {
+        self.state.lock().await.running.as_ref().map(|r| r.pid)
+    }
+
+    /// Forks a child that runs `plan` with `stdio`; returns its pid.
+    pub async fn fork(&self, plan: ForkPlan, stdio: ChildStdio) -> Result<u32, ForkError> {
+        let mut state = self.state.lock().await;
+        if state.running.is_none() {
+            if state.retry_at.is_some_and(|t| Instant::now() < t) {
+                return Err(ForkError::Down("waiting before the next start".into()));
+            }
+            match self.start().await {
+                Ok(r) => {
+                    tracing::info!(
+                        "endpoint {}: fork spawner mother started (pid {})",
+                        self.endpoint,
+                        r.pid
+                    );
+                    state.running = Some(r);
+                    state.failures = 0;
+                    state.retry_at = None;
+                }
+                Err(e) => {
+                    state.failures += 1;
+                    let backoff = Duration::from_secs(1 << state.failures.min(6)).min(MAX_BACKOFF);
+                    state.retry_at = Some(Instant::now() + backoff);
+                    tracing::warn!(
+                        "endpoint {}: cannot start the fork spawner's mother: {e}; using the exec spawner, next try in {backoff:?}",
+                        self.endpoint
+                    );
+                    return Err(ForkError::Down(e));
+                }
+            }
+        }
+        let running = state.running.as_ref().expect("started above");
+        let text = request_text(&plan, plan.fds.len())?;
+        let mut fds: Vec<RawFd> = plan.fds.iter().map(AsRawFd::as_raw_fd).collect();
+        fds.push(stdio.stdin.as_raw_fd());
+        fds.push(stdio.stdout.as_raw_fd());
+        let answer = tokio::time::timeout(REQUEST_TIMEOUT, async {
+            send(&running.socket, text.as_bytes(), &fds).await?;
+            recv(&running.socket).await
+        })
+        .await;
+        // The mother has its own copies now; the child gets them from it.
+        drop(plan);
+        drop(stdio);
+        let failure = match answer {
+            Ok(Ok(reply)) => match parse_reply(&reply) {
+                Reply::Forked(pid) => return Ok(pid),
+                Reply::Error(e) => return Err(ForkError::Refused(e)),
+                Reply::Other(r) => format!("unexpected answer {r:?}"),
+            },
+            Ok(Err(e)) => e.to_string(),
+            Err(_) => format!("no answer within {REQUEST_TIMEOUT:?}"),
+        };
+        tracing::warn!(
+            "endpoint {}: the fork spawner's mother failed ({failure}); restarting it",
+            self.endpoint
+        );
+        state.running = None;
+        Err(ForkError::Down(failure))
+    }
+
+    /// The image command with the mother's environment and directory.
+    fn command(&self) -> Result<Command, String> {
+        let (program, args) = self
+            .argv
+            .split_first()
+            .ok_or("the image manifest has no command line")?;
+        let mut cmd = Command::new(program);
+        cmd.args(args)
+            .env_clear()
+            .env("PATH", "/usr/local/bin:/usr/bin:/bin")
+            .env("LANG", "C.UTF-8")
+            .envs(self.env.iter().map(|(k, v)| (k, v)))
+            .current_dir(&self.dir)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .process_group(0)
+            .kill_on_drop(true);
+        Ok(cmd)
+    }
+
+    /// `mother.lisp` compiled by this image, compiling it first if needed.
+    ///
+    /// The mother loads compiled code, but must not run the compiler
+    /// itself: compiling touches so much of the image that the mother's
+    /// resident memory more than doubles, and every page it touches is
+    /// shared with, and charged to, the workers. Interpreting avoids that
+    /// but allocates on every step, in the mother and in each child. So a
+    /// throwaway run of the image compiles it, once per image and version of
+    /// the file.
+    async fn compiled(&self) -> Result<PathBuf, String> {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::hash::DefaultHasher::new();
+        (MOTHER_LISP, &self.argv).hash(&mut h);
+        let fasl = self
+            .dir
+            .join(format!("maximapool-mother-{:016x}.fasl", h.finish()));
+        if fasl.exists() {
+            return Ok(fasl);
+        }
+        let source = self.dir.join("maximapool-mother.lisp");
+        std::fs::write(&source, MOTHER_LISP).map_err(|e| format!("{}: {e}", source.display()))?;
+        let partial = fasl.with_extension("fasl.partial");
+        let lisp_path = |p: &Path| {
+            p.to_str()
+                .map(maxima_string)
+                .ok_or("the mother's path is not valid UTF-8")
+        };
+        let script = format!(
+            ":lisp (compile-file {} :output-file {})\nquit();\n",
+            lisp_path(&source)?,
+            lisp_path(&partial)?
+        );
+        let mut process = self
+            .command()?
+            .spawn()
+            .map_err(|e| format!("cannot run the image: {e}"))?;
+        let mut stdin = process.stdin.take().expect("piped stdin");
+        stdin
+            .write_all(script.as_bytes())
+            .await
+            .map_err(|e| format!("writing to the image: {e}"))?;
+        drop(stdin);
+        let out = tokio::time::timeout(START_TIMEOUT, process.wait_with_output())
+            .await
+            .map_err(|_| format!("compiling the mother took over {START_TIMEOUT:?}"))?
+            .map_err(|e| format!("compiling the mother: {e}"))?;
+        if !partial.exists() {
+            let text = String::from_utf8_lossy(&out.stdout);
+            let mut tail: Vec<&str> = text.lines().rev().take(15).collect();
+            tail.reverse();
+            return Err(format!("compiling the mother failed: {}", tail.join(" | ")));
+        }
+        std::fs::rename(&partial, &fasl).map_err(|e| format!("{}: {e}", fasl.display()))?;
+        Ok(fasl)
+    }
+
+    async fn start(&self) -> Result<Running, String> {
+        std::fs::create_dir_all(&self.dir).map_err(|e| format!("{}: {e}", self.dir.display()))?;
+        let fasl = self.compiled().await?;
+        let fasl = fasl
+            .to_str()
+            .ok_or("the mother's path is not valid UTF-8")?;
+
+        let (ours, theirs) = seqpacket_pair().map_err(|e| format!("socketpair: {e}"))?;
+        let mut cmd = self.command()?;
+        let theirs_fd = theirs.as_raw_fd();
+        // SAFETY: dup2 and fcntl only, between fork and exec.
+        unsafe {
+            cmd.pre_exec(move || {
+                if theirs_fd == 3 {
+                    let flags = libc::fcntl(3, libc::F_GETFD);
+                    if flags < 0 || libc::fcntl(3, libc::F_SETFD, flags & !libc::FD_CLOEXEC) < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                } else if libc::dup2(theirs_fd, 3) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut process = cmd
+            .spawn()
+            .map_err(|e| format!("cannot run the image: {e}"))?;
+        drop(theirs);
+        let pid = process.id().unwrap_or(0);
+
+        for (stream, name) in [
+            (
+                process
+                    .stdout
+                    .take()
+                    .map(|s| Box::new(s) as Box<dyn tokio::io::AsyncRead + Send + Unpin>),
+                "stdout",
+            ),
+            (
+                process
+                    .stderr
+                    .take()
+                    .map(|s| Box::new(s) as Box<dyn tokio::io::AsyncRead + Send + Unpin>),
+                "stderr",
+            ),
+        ] {
+            let Some(stream) = stream else { continue };
+            let endpoint = self.endpoint.clone();
+            tokio::spawn(async move {
+                let mut lines = BufReader::new(stream).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    tracing::debug!("endpoint {endpoint}: mother {name}: {line}");
+                }
+            });
+        }
+
+        let mut stdin = process.stdin.take().expect("piped stdin");
+        let load = format!(
+            ":lisp (load {})\n:lisp (maximapool-mother:run 3 :close-range {} :mount-setattr {} :capabilities {})\n",
+            maxima_string(fasl),
+            libc::SYS_close_range,
+            libc::SYS_mount_setattr,
+            MOTHER_CAPABILITIES,
+        );
+        stdin
+            .write_all(load.as_bytes())
+            .await
+            .map_err(|e| format!("writing to the mother: {e}"))?;
+        drop(stdin);
+
+        // SAFETY: the AsyncFd owns the descriptor, so it stays open and the
+        // same for the AsyncFd's lifetime.
+        let socket = unsafe { AsyncFd::register(ours) }.map_err(|e| e.to_string())?;
+        let ready = tokio::time::timeout(START_TIMEOUT, recv(&socket))
+            .await
+            .map_err(|_| format!("not ready within {START_TIMEOUT:?}"))?
+            .map_err(|e| format!("it exited while loading ({e}); see the debug log"))?;
+        match parse_reply(&ready) {
+            Reply::Other(r) if r.to_ascii_uppercase().starts_with("(:READY") => {}
+            other => return Err(format!("unexpected first message {other:?}")),
+        }
+        Ok(Running {
+            _process: process,
+            socket,
+            pid,
+        })
+    }
+}
+
+/// The request for one child, as the mother reads it.
+fn request_text(plan: &ForkPlan, first_stdio: usize) -> Result<String, ForkError> {
+    let lisp_str = |s: &str| format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""));
+    let cwd = plan
+        .cwd
+        .to_str()
+        .ok_or_else(|| ForkError::Refused("the worker directory is not valid UTF-8".into()))?;
+    let env: String = plan
+        .env
+        .iter()
+        .map(|(k, v)| format!("({} . {})", lisp_str(k), lisp_str(v)))
+        .collect::<Vec<_>>()
+        .join(" ");
+    Ok(format!(
+        "(:spawn :ops {} :env ({env}) :cwd {} :stdin {} :stdout {})",
+        plan.ops,
+        lisp_str(cwd),
+        first_stdio,
+        first_stdio + 1
+    ))
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Reply {
+    Forked(u32),
+    Error(String),
+    Other(String),
+}
+
+fn parse_reply(text: &str) -> Reply {
+    let t = text.trim();
+    let upper = t.to_ascii_uppercase();
+    if let Some(rest) = upper.strip_prefix("(:FORKED ") {
+        if let Ok(pid) = rest.trim_end_matches(')').trim().parse() {
+            return Reply::Forked(pid);
+        }
+    }
+    if upper.starts_with("(:ERROR ") {
+        let msg = t["(:ERROR ".len()..].trim_end_matches(')').trim();
+        let msg = msg
+            .strip_prefix('"')
+            .and_then(|m| m.strip_suffix('"'))
+            .unwrap_or(msg);
+        return Reply::Error(msg.replace("\\\"", "\"").replace("\\\\", "\\"));
+    }
+    Reply::Other(t.to_string())
+}
+
+fn seqpacket_pair() -> std::io::Result<(OwnedFd, OwnedFd)> {
+    let mut fds = [0 as libc::c_int; 2];
+    // SAFETY: socketpair fills both descriptors, which we then own.
+    unsafe {
+        if libc::socketpair(
+            libc::AF_UNIX,
+            libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC,
+            0,
+            fds.as_mut_ptr(),
+        ) < 0
+        {
+            return Err(std::io::Error::last_os_error());
+        }
+        let ours = OwnedFd::from_raw_fd(fds[0]);
+        let theirs = OwnedFd::from_raw_fd(fds[1]);
+        let flags = libc::fcntl(fds[0], libc::F_GETFL);
+        if flags < 0 || libc::fcntl(fds[0], libc::F_SETFL, flags | libc::O_NONBLOCK) < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok((ours, theirs))
+    }
+}
+
+/// Sends one message with `fds` attached.
+async fn send(socket: &AsyncFd<OwnedFd>, data: &[u8], fds: &[RawFd]) -> std::io::Result<()> {
+    let fd_bytes = std::mem::size_of_val(fds) as u32;
+    // SAFETY: CMSG_SPACE is a pure computation.
+    let space = unsafe { libc::CMSG_SPACE(fd_bytes) } as usize;
+    let mut control = vec![0u8; space];
+    loop {
+        let mut guard = socket.writable().await?;
+        let result = guard.try_io(|inner| {
+            let mut iov = libc::iovec {
+                iov_base: data.as_ptr() as *mut libc::c_void,
+                iov_len: data.len(),
+            };
+            // SAFETY: msghdr is plain data; all pointers below point into
+            // buffers that live for the call.
+            let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+            msg.msg_iov = &mut iov;
+            msg.msg_iovlen = 1;
+            msg.msg_control = control.as_mut_ptr().cast();
+            msg.msg_controllen = space as _;
+            unsafe {
+                let cmsg = libc::CMSG_FIRSTHDR(&msg);
+                (*cmsg).cmsg_level = libc::SOL_SOCKET;
+                (*cmsg).cmsg_type = libc::SCM_RIGHTS;
+                (*cmsg).cmsg_len = libc::CMSG_LEN(fd_bytes) as _;
+                std::ptr::copy_nonoverlapping(
+                    fds.as_ptr().cast::<u8>(),
+                    libc::CMSG_DATA(cmsg),
+                    fd_bytes as usize,
+                );
+                let n = libc::sendmsg(inner.as_raw_fd(), &msg, libc::MSG_NOSIGNAL);
+                if n < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+            }
+            Ok(())
+        });
+        match result {
+            Ok(r) => return r,
+            Err(_would_block) => continue,
+        }
+    }
+}
+
+/// Receives one message as text; an error when the mother has gone.
+async fn recv(socket: &AsyncFd<OwnedFd>) -> std::io::Result<String> {
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let mut guard = socket.readable().await?;
+        let result = guard.try_io(|inner| {
+            // SAFETY: a read into our buffer.
+            let n = unsafe { libc::recv(inner.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len(), 0) };
+            if n < 0 {
+                Err(std::io::Error::last_os_error())
+            } else {
+                Ok(n as usize)
+            }
+        });
+        match result {
+            Ok(Ok(0)) => return Err(std::io::Error::other("the mother closed its socket")),
+            Ok(Ok(n)) => return Ok(String::from_utf8_lossy(&buf[..n]).into_owned()),
+            Ok(Err(e)) => return Err(e),
+            Err(_would_block) => continue,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replies_are_parsed() {
+        assert_eq!(parse_reply("(:FORKED 1234)"), Reply::Forked(1234));
+        assert_eq!(parse_reply("(:forked 5)\n"), Reply::Forked(5));
+        assert_eq!(
+            parse_reply(r#"(:ERROR "no \"such\" thing")"#),
+            Reply::Error(r#"no "such" thing"#.into())
+        );
+        assert_eq!(parse_reply("(:READY 7)"), Reply::Other("(:READY 7)".into()));
+    }
+
+    #[test]
+    fn the_request_names_the_stdio_after_the_plan_descriptors() {
+        let (a, b) = seqpacket_pair().unwrap();
+        let plan = ForkPlan {
+            ops: "((10 :sethostname \"maxima\"))".into(),
+            fds: vec![a, b],
+            env: vec![("HOME".into(), "/w \"x\"".into())],
+            cwd: "/w".into(),
+        };
+        let text = request_text(&plan, plan.fds.len()).unwrap();
+        assert_eq!(
+            text,
+            r#"(:spawn :ops ((10 :sethostname "maxima")) :env (("HOME" . "/w \"x\"")) :cwd "/w" :stdin 2 :stdout 3)"#
+        );
+    }
+}

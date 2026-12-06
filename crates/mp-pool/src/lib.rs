@@ -8,6 +8,7 @@
 //!   parallel-startup calibration and AIMD adaptation.
 
 pub mod exec;
+pub mod fork;
 pub mod memory;
 pub mod pool;
 pub mod spawner;
