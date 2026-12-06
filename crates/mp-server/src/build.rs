@@ -196,6 +196,35 @@ impl Builder {
         Ok((p.version.to_string(), p.lisp.to_string()))
     }
 
+    /// The installation and gnuplot an endpoint would be built with.
+    fn inputs(
+        &self,
+        src: &mp_config::EndpointSource,
+        warnings: &mut Vec<String>,
+    ) -> Result<(&mp_maxima::probe::Probe, String), String> {
+        let text = std::fs::read_to_string(&src.settings_php).map_err(|e| e.to_string())?;
+        let supported = supported_maxima_versions(&text).map_err(|e| e.to_string())?;
+        let install = select_installation(&self.probes, &supported, &src.config)?;
+        let gnuplot_cmd = src.config.gnuplot.as_deref().unwrap_or(&self.cfg.gnuplot);
+        Ok((install, resolve_gnuplot(gnuplot_cmd, warnings)))
+    }
+
+    /// The fingerprint the endpoint's image would have now, without building.
+    pub fn fingerprint(&self, src: &mp_config::EndpointSource) -> Result<String, String> {
+        let (install, gnuplot) = self.inputs(src, &mut Vec::new())?;
+        let req = BuildRequest {
+            source: src,
+            install,
+            state_dir: &self.cfg.state_dir,
+            gnuplot: &gnuplot,
+            build_timeout: self.cfg.limits.build_timeout,
+            smoke_timeout: SMOKE_TIMEOUT,
+            force: false,
+            isolation: &self.sandbox,
+        };
+        mp_maxima::image::image_fingerprint(&req).map_err(|e| e.message)
+    }
+
     /// Builds (or confirms) one endpoint's image.
     pub async fn build_endpoint(
         &self,
@@ -213,19 +242,10 @@ impl Builder {
             }
         };
         let mut warnings = ep.warnings.clone();
-        let supported = match std::fs::read_to_string(&src.settings_php)
-            .map_err(|e| e.to_string())
-            .and_then(|t| supported_maxima_versions(&t).map_err(|e| e.to_string()))
-        {
-            Ok(v) => v,
+        let (install, gnuplot) = match self.inputs(src, &mut warnings) {
+            Ok(i) => i,
             Err(e) => return (EndpointBuild::failed(&ep.name, e, warnings), None),
         };
-        let install = match select_installation(&self.probes, &supported, &src.config) {
-            Ok(p) => p,
-            Err(e) => return (EndpointBuild::failed(&ep.name, e, warnings), None),
-        };
-        let gnuplot_cmd = src.config.gnuplot.as_deref().unwrap_or(&cfg.gnuplot);
-        let gnuplot = resolve_gnuplot(gnuplot_cmd, &mut warnings);
         let req = BuildRequest {
             source: src,
             install,

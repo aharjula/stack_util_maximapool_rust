@@ -97,9 +97,15 @@ fn stack_body(input: &str, timeout_ms: u32, ploturlbase: &str) -> String {
     )
 }
 
-#[test]
-#[ignore = "needs a real Maxima and takes a while"]
-fn serves_stack_requests() {
+/// A running server with one endpoint, `stack`.
+struct Running {
+    root: tempfile::TempDir,
+    addr: SocketAddr,
+    config: PathBuf,
+    _server: Server,
+}
+
+fn start() -> Running {
     let maxima = std::env::var_os("MP_TEST_MAXIMA")
         .map(PathBuf::from)
         .or_else(|| {
@@ -152,7 +158,7 @@ fn serves_stack_requests() {
         .stderr(Stdio::inherit())
         .spawn()
         .unwrap();
-    let _server = Server(child);
+    let server = Server(child);
     let t0 = Instant::now();
     while TcpStream::connect(addr).is_err() {
         assert!(
@@ -161,6 +167,20 @@ fn serves_stack_requests() {
         );
         std::thread::sleep(Duration::from_millis(20));
     }
+    Running {
+        root,
+        addr,
+        config,
+        _server: server,
+    }
+}
+
+#[test]
+#[ignore = "needs a real Maxima and takes a while"]
+fn serves_stack_requests() {
+    let running = start();
+    let addr = running.addr;
+    let t0 = Instant::now();
 
     // Sent before the image is ready: it queues and is answered.
     let r = request(
@@ -225,4 +245,103 @@ fn serves_stack_requests() {
         request(addr, "POST", "/nope", &stack_body("1;", 1000, "!ploturl!")).status,
         404
     );
+}
+
+/// `maximapool reload` through the admin socket: exit code and output.
+fn reload(config: &std::path::Path, args: &[&str]) -> (bool, String) {
+    let out = Command::new(env!("CARGO_BIN_EXE_maximapool"))
+        .arg("-c")
+        .arg(config)
+        .arg("reload")
+        .args(args)
+        .output()
+        .unwrap();
+    (
+        out.status.success(),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+    )
+}
+
+#[test]
+#[ignore = "needs a real Maxima and takes a while"]
+fn reloads() {
+    let r = start();
+    let (addr, config) = (r.addr, &r.config);
+    let ep = r.root.path().join("endpoints/stack");
+    let ask =
+        |path: &str| request(addr, "POST", path, &stack_body("1+1;", 5000, "!ploturl!")).status;
+    // The first request waits for the startup build.
+    assert_eq!(ask("/stack"), 200);
+
+    let (ok, out) = reload(config, &[]);
+    assert!(ok && out.contains("/stack/: unchanged"), "{out}");
+
+    std::fs::write(ep.join("endpoint.toml"), "floor = 3\n").unwrap();
+    let (ok, out) = reload(config, &["stack"]);
+    assert!(ok && out.contains("/stack/: settings-updated"), "{out}");
+
+    let ml = std::fs::read_to_string(ep.join("maximalocal.mac")).unwrap();
+    std::fs::write(ep.join("maximalocal.mac"), format!("{ml}\n/* changed */\n")).unwrap();
+    let (ok, out) = reload(config, &["stack"]);
+    assert!(
+        ok && out.contains("/stack/: rebuilding") && out.contains("ready (built"),
+        "{out}"
+    );
+    assert_eq!(ask("/stack"), 200);
+
+    // Fail closed: a broken source stops the endpoint at once.
+    std::fs::write(
+        ep.join("maximalocal.mac"),
+        format!("{ml}\nx : : ) broken(\n"),
+    )
+    .unwrap();
+    let (ok, out) = reload(config, &["stack"]);
+    assert!(!ok && out.contains("/stack/: FAILED"), "{out}");
+    assert_eq!(ask("/stack"), 500);
+
+    // Added and removed endpoints; an unknown name.
+    std::fs::write(ep.join("maximalocal.mac"), &ml).unwrap();
+    let extra = r.root.path().join("endpoints/extra");
+    std::fs::create_dir_all(&extra).unwrap();
+    std::os::unix::fs::symlink(
+        std::fs::read_link(ep.join("stack")).unwrap(),
+        extra.join("stack"),
+    )
+    .unwrap();
+    std::fs::write(extra.join("maximalocal.mac"), &ml).unwrap();
+    let (ok, out) = reload(config, &[]);
+    assert!(ok && out.contains("/extra/: added"), "{out}");
+    assert_eq!(ask("/extra"), 200);
+    assert_eq!(ask("/stack"), 200);
+    std::fs::remove_dir_all(&extra).unwrap();
+    let (ok, out) = reload(config, &[]);
+    assert!(ok && out.contains("/extra/: removed"), "{out}");
+    assert_eq!(ask("/extra"), 404);
+    let (ok, out) = reload(config, &["nope"]);
+    assert!(!ok && out.contains("no endpoint named 'nope'"), "{out}");
+
+    // A setting that needs a restart fails the reload but changes nothing.
+    let text = std::fs::read_to_string(config).unwrap();
+    std::fs::write(
+        config,
+        text.replace("tmp_dir = \"tmp\"", "tmp_dir = \"tmp2\""),
+    )
+    .unwrap();
+    let (ok, out) = reload(config, &[]);
+    assert!(
+        !ok && out.contains("only take effect at a restart") && out.contains("tmp_dir"),
+        "{out}"
+    );
+    assert_eq!(ask("/stack"), 200);
+
+    let status = Command::new(env!("CARGO_BIN_EXE_maximapool"))
+        .arg("-c")
+        .arg(config)
+        .args(["status", "--json"])
+        .output()
+        .unwrap();
+    assert!(status.status.success());
+    let v: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
+    assert_eq!(v["endpoints"][0]["name"], "stack");
+    assert_eq!(v["endpoints"][0]["state"], "ready");
 }

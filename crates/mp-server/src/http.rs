@@ -44,7 +44,7 @@ fn health_input() -> String {
 }
 
 pub fn router<S: Spawner>(app: Arc<App<S>>) -> Router {
-    let limit = app.requests.max_body;
+    let limit = app.request_settings().max_body;
     Router::new()
         .route("/", get(overview::<S>))
         .route("/healthz", get(|| async { text(StatusCode::OK, "ok\n") }))
@@ -139,7 +139,7 @@ async fn evaluate<S: Spawner>(
     };
     let timeout = match parse_timeout(
         f.get("timeout").map(String::as_str),
-        app.requests.default_timeout,
+        app.request_settings().default_timeout,
         info.max_request_timeout,
     ) {
         Ok(t) => t,
@@ -177,7 +177,7 @@ async fn evaluate<S: Spawner>(
             "request"
         ),
     }
-    if let (Some(d), Some(r)) = (&app.dumper, &result)
+    if let (Some(d), Some(r)) = (app.dumper(), &result)
         && matches!(
             outcome,
             Outcome::Timeout | Outcome::MemoryLimit | Outcome::Error
@@ -278,7 +278,7 @@ fn acquire_error<S: Spawner>(app: &App<S>, e: AcquireError) -> (Outcome, Respons
             );
             r.headers_mut().insert(
                 header::RETRY_AFTER,
-                HeaderValue::from(app.requests.retry_after.as_secs().max(1)),
+                HeaderValue::from(app.request_settings().retry_after.as_secs().max(1)),
             );
             (Outcome::QueueTimeout, r)
         }
@@ -379,37 +379,41 @@ fn layers_json(layers: &[(&'static str, bool)]) -> Value {
     )
 }
 
-async fn overview<S: Spawner>(
-    State(app): State<Arc<App<S>>>,
-    RawQuery(query): RawQuery,
-    headers: HeaderMap,
-) -> Response {
-    let q = form(b"", query.as_deref());
+/// The overview: server, pool and endpoints. Without `show_protected`,
+/// endpoints with authentication only show their name and state. Also
+/// returns the endpoint names.
+pub fn overview_json<S: Spawner>(app: &App<S>, show_protected: bool) -> (Value, Vec<String>) {
     let status = app.pool.status();
     let infos = app.endpoints.read().expect("endpoints lock").clone();
-    let mut names: Vec<&String> = infos.keys().collect();
+    let mut names: Vec<String> = infos.keys().cloned().collect();
     names.sort();
     let endpoints: Vec<Value> = names
         .iter()
         .map(|n| {
-            let info = &infos[*n];
-            let p = status.endpoints.iter().find(|e| &e.name == *n);
+            let info = &infos[n];
+            let p = status.endpoints.iter().find(|e| &e.name == n);
             let state = p.map(|p| p.state).unwrap_or("unknown");
-            if info.auth.is_some() {
+            if info.auth.is_some() && !show_protected {
                 // Protected endpoints only show that they exist.
                 json!({"name": n, "state": state, "authentication": true})
             } else {
-                json!({
+                let mut v = json!({
                     "name": n,
                     "state": state,
-                    "authentication": false,
+                    "authentication": info.auth.is_some(),
                     "maxima": info.image.as_ref().map(|i| format!("{} ({})", i.maxima_version, i.lisp)),
                     "stack": info.image.as_ref().map(|i| i.stack_library_version.clone()),
                     "ready": p.map(|p| p.ready),
                     "in_use": p.map(|p| p.in_use),
                     "waiting": p.map(|p| p.waiting),
                     "requests_per_second": p.map(|p| (p.requests_per_second * 100.0).round() / 100.0),
-                })
+                });
+                if show_protected {
+                    v["error"] = json!(info.error);
+                    v["image"] = json!(info.image);
+                    v["pool"] = json!(p);
+                }
+                v
             }
         })
         .collect();
@@ -432,7 +436,16 @@ async fn overview<S: Spawner>(
         },
         "endpoints": endpoints,
     });
-    let links: Vec<String> = names.iter().map(|n| n.to_string()).collect();
+    (body, names)
+}
+
+async fn overview<S: Spawner>(
+    State(app): State<Arc<App<S>>>,
+    RawQuery(query): RawQuery,
+    headers: HeaderMap,
+) -> Response {
+    let q = form(b"", query.as_deref());
+    let (body, links) = overview_json(&app, false);
     page(&headers, &q, "MaximaPool", body, Some(&links))
 }
 

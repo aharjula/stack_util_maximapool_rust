@@ -7,7 +7,7 @@ use crate::metrics::Metrics;
 use mp_pool::{Pool, Spawner};
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap};
-use std::sync::RwLock;
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// What the HTTP layer needs to know about an endpoint, besides the pool.
@@ -16,6 +16,8 @@ pub struct EndpointInfo {
     /// Username to password hash; `None` means no authentication.
     pub auth: Option<BTreeMap<String, String>>,
     pub max_request_timeout: Duration,
+    /// The endpoint's own floor (`endpoint.toml`); `None` uses the default.
+    pub floor: Option<u32>,
     pub image: Option<ImageInfo>,
     pub building_since_unix: Option<u64>,
     pub error: Option<String>,
@@ -99,11 +101,11 @@ impl RequestSettings {
 pub struct App<S: Spawner> {
     pub pool: Pool<S>,
     pub endpoints: RwLock<HashMap<String, EndpointInfo>>,
-    pub requests: RequestSettings,
+    requests: RwLock<RequestSettings>,
     pub metrics: Metrics,
     pub server: ServerInfo,
     pub auth: AuthCache,
-    pub dumper: Option<Dumper>,
+    dumper: RwLock<Option<Arc<Dumper>>>,
 }
 
 impl<S: Spawner> App<S> {
@@ -116,12 +118,31 @@ impl<S: Spawner> App<S> {
         App {
             pool,
             endpoints: RwLock::new(HashMap::new()),
-            requests,
+            requests: RwLock::new(requests),
             metrics: Metrics::default(),
             server,
             auth: AuthCache::default(),
-            dumper,
+            dumper: RwLock::new(dumper.map(Arc::new)),
         }
+    }
+
+    pub fn request_settings(&self) -> RequestSettings {
+        self.requests.read().expect("settings lock").clone()
+    }
+
+    /// Applies reloaded settings (`max_body` stays: the router has it).
+    pub fn set_request_settings(&self, new: RequestSettings) {
+        let mut r = self.requests.write().expect("settings lock");
+        let max_body = r.max_body;
+        *r = RequestSettings { max_body, ..new };
+    }
+
+    pub fn dumper(&self) -> Option<Arc<Dumper>> {
+        self.dumper.read().expect("dumper lock").clone()
+    }
+
+    pub fn set_dumper(&self, d: Option<Dumper>) {
+        *self.dumper.write().expect("dumper lock") = d.map(Arc::new);
     }
 
     pub fn endpoint(&self, name: &str) -> Option<EndpointInfo> {

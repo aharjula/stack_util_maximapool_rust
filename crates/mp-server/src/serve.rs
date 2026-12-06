@@ -3,29 +3,28 @@
 //!
 //! 1. Privileged, single-threaded setup: the sandbox (cgroups), the state and
 //!    worker directories, a sweep of worker directories left by an earlier
-//!    run, binding the port and reading the TLS key.
+//!    run, binding the port and the admin socket, and reading the TLS key.
 //! 2. Dropping every capability the active isolation layers do not need.
 //!    Capabilities are per thread, so this happens before the runtime
 //!    starts; its threads inherit the reduced sets.
-//! 3. The runtime: endpoints are discovered and registered as building (so
-//!    requests queue at once), the port serves immediately, and images are
-//!    built or confirmed in the background, `max_concurrent_builds` at a time.
+//! 3. The runtime: the port and the admin socket serve immediately; the
+//!    endpoints are registered as building (so requests queue at once) and
+//!    their images built or confirmed in the background (see [`crate::reload`]).
 
-use crate::app::{App, EndpointInfo, ImageInfo, RequestSettings, ServerInfo};
-use crate::build::Builder;
+use crate::app::{App, RequestSettings, ServerInfo};
 use crate::dumps::Dumper;
+use crate::reload::{Server, Sink};
 use mp_config::global::{LogFormat, LoggingConfig};
-use mp_config::{DiscoveredEndpoint, GlobalConfig, discover_endpoints};
+use mp_config::{GlobalConfig, discover_endpoints};
 use mp_pool::exec::ExecSpawner;
 use mp_pool::memory::SystemMemory;
 use mp_pool::{Pool, PoolSettings};
 use mp_sandbox::{Sandbox, SandboxSettings};
 use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::Semaphore;
 
 /// Generous: a worker normally starts in well under a second.
 const WORKER_STARTUP_TIMEOUT: Duration = Duration::from_secs(60);
@@ -44,11 +43,11 @@ pub fn init_logging(cfg: &LoggingConfig) {
     }
 }
 
-type Image = <ExecSpawner as mp_pool::Spawner>::Image;
-
-pub fn serve(cfg: GlobalConfig) -> ExitCode {
+pub fn serve(cfg: GlobalConfig, config_path: &Path) -> ExitCode {
     init_logging(&cfg.logging);
-    match setup_and_run(cfg) {
+    let config_path =
+        std::path::absolute(config_path).unwrap_or_else(|_| config_path.to_path_buf());
+    match setup_and_run(cfg, config_path) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             tracing::error!("{e}");
@@ -57,7 +56,7 @@ pub fn serve(cfg: GlobalConfig) -> ExitCode {
     }
 }
 
-fn setup_and_run(cfg: GlobalConfig) -> Result<(), String> {
+fn setup_and_run(cfg: GlobalConfig, config_path: PathBuf) -> Result<(), String> {
     let sandbox = Sandbox::new(SandboxSettings::from_config(&cfg)).map_err(|e| e.to_string())?;
     for w in sandbox.warnings() {
         tracing::warn!("{w}");
@@ -71,6 +70,7 @@ fn setup_and_run(cfg: GlobalConfig) -> Result<(), String> {
         .map_err(|e| format!("cannot listen on {}: {e}", cfg.listen))?;
     listener.set_nonblocking(true).map_err(|e| e.to_string())?;
     let tls = cfg.tls.as_ref().map(crate::tls::load).transpose()?;
+    let admin = crate::admin::bind(&cfg.admin_socket, cfg.admin_group.as_deref())?;
 
     let kept = sandbox
         .drop_capabilities()
@@ -88,7 +88,9 @@ fn setup_and_run(cfg: GlobalConfig) -> Result<(), String> {
         .enable_all()
         .build()
         .map_err(|e| format!("cannot start the runtime: {e}"))?;
-    let result = runtime.block_on(run(cfg, sandbox, listener, tls, kept));
+    let socket = cfg.admin_socket.clone();
+    let result = runtime.block_on(run(cfg, config_path, sandbox, listener, admin, tls, kept));
+    let _ = std::fs::remove_file(&socket);
     // Let the blocking clean-ups of the last workers finish.
     runtime.shutdown_timeout(Duration::from_secs(5));
     result
@@ -155,8 +157,10 @@ pub fn sweep_worker_dirs(tmp_dir: &Path) -> usize {
 
 async fn run(
     cfg: GlobalConfig,
+    config_path: PathBuf,
     sandbox: Sandbox,
     listener: std::net::TcpListener,
+    admin: std::os::unix::net::UnixListener,
     tls: Option<Arc<tokio_rustls::rustls::ServerConfig>>,
     kept: Vec<&'static str>,
 ) -> Result<(), String> {
@@ -177,15 +181,9 @@ async fn run(
         Dumper::from_config(&cfg),
     ));
 
-    let discovery =
-        discover_endpoints(&cfg.endpoints_dir).map_err(|e| format!("endpoints directory: {e}"))?;
-    for s in &discovery.skipped {
-        tracing::warn!("skipped: {s}");
-    }
-    if discovery.endpoints.is_empty() {
-        tracing::warn!("no endpoints found in {}", cfg.endpoints_dir.display());
-    }
-    let to_build = register_endpoints(&app, &cfg, discovery.endpoints);
+    // A missing or unreadable endpoints directory is a configuration error.
+    discover_endpoints(&cfg.endpoints_dir).map_err(|e| format!("endpoints directory: {e}"))?;
+    let server = Arc::new(Server::new(app.clone(), sandbox, config_path, cfg.clone()));
 
     let router = crate::http::router(app.clone());
     let tcp = tokio::net::TcpListener::from_std(listener).map_err(|e| e.to_string())?;
@@ -195,7 +193,11 @@ async fn run(
         if tls.is_some() { "https://" } else { "http://" }
     );
 
-    tokio::spawn(build_all(app.clone(), cfg.clone(), sandbox, to_build));
+    let admin = tokio::net::UnixListener::from_std(admin).map_err(|e| e.to_string())?;
+    tracing::info!("admin socket {}", cfg.admin_socket.display());
+    tokio::spawn(crate::admin::serve(admin, server.clone()));
+    let s = server.clone();
+    tokio::spawn(async move { s.startup(&Sink::log_only()).await });
 
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
     tokio::spawn(async move {
@@ -245,116 +247,6 @@ async fn stop_signal() {
         _ = term.recv() => {}
         _ = tokio::signal::ctrl_c() => {}
     }
-}
-
-/// Registers every endpoint: broken ones as failed, the rest as building.
-/// Returns those to build.
-fn register_endpoints(
-    app: &App<ExecSpawner>,
-    cfg: &GlobalConfig,
-    endpoints: Vec<DiscoveredEndpoint>,
-) -> Vec<DiscoveredEndpoint> {
-    let mut to_build = Vec::new();
-    for ep in endpoints {
-        for w in &ep.warnings {
-            tracing::warn!("/{}/: {w}", ep.name);
-        }
-        let src = match &ep.outcome {
-            Ok(src) => src,
-            Err(problems) => {
-                let error = problems.join("; ");
-                tracing::error!("/{}/ cannot be served: {error}", ep.name);
-                app.endpoint_failed(&ep.name, error, ep.warnings.clone());
-                continue;
-            }
-        };
-        if let Some(auth) = &src.config.auth
-            && let Err(e) = crate::auth::validate_users(&auth.users)
-        {
-            let error = format!("endpoint.toml: {e}");
-            tracing::error!("/{}/ cannot be served: {error}", ep.name);
-            app.endpoint_failed(&ep.name, error, ep.warnings.clone());
-            continue;
-        }
-        let info = EndpointInfo {
-            auth: src.config.auth.as_ref().map(|a| a.users.clone()),
-            max_request_timeout: src
-                .config
-                .max_request_timeout
-                .unwrap_or(cfg.limits.max_request_timeout),
-            warnings: ep.warnings.clone(),
-            ..EndpointInfo::default()
-        };
-        app.endpoint_building(&ep.name, info, src.config.floor);
-        to_build.push(ep);
-    }
-    to_build
-}
-
-/// Probes the binaries once, then builds the endpoints concurrently.
-async fn build_all(
-    app: Arc<App<ExecSpawner>>,
-    cfg: GlobalConfig,
-    sandbox: Sandbox,
-    endpoints: Vec<DiscoveredEndpoint>,
-) {
-    if endpoints.is_empty() {
-        return;
-    }
-    let (mut errors, mut warnings, mut installs) = (Vec::new(), Vec::new(), Vec::new());
-    let builder = Builder::prepare(&cfg, sandbox, &mut errors, &mut warnings, &mut installs).await;
-    for i in &installs {
-        tracing::info!("found {i}");
-    }
-    for w in &warnings {
-        tracing::warn!("{w}");
-    }
-    for e in &errors {
-        tracing::error!("{e}");
-    }
-    let Some(builder) = builder else {
-        for ep in &endpoints {
-            app.endpoint_failed(&ep.name, errors.join("; "), ep.warnings.clone());
-        }
-        return;
-    };
-    let builder = Arc::new(builder);
-    let permits = Arc::new(Semaphore::new(cfg.limits.max_concurrent_builds as usize));
-    let mut tasks = tokio::task::JoinSet::new();
-    for ep in endpoints {
-        let (app, builder, permits) = (app.clone(), builder.clone(), permits.clone());
-        tasks.spawn(async move {
-            let _permit = permits.acquire_owned().await.expect("semaphore open");
-            let floor = ep.outcome.as_ref().ok().and_then(|s| s.config.floor);
-            tracing::info!("/{}/: checking the image", ep.name);
-            let (report, manifest) = builder.build_endpoint(&ep, false).await;
-            for w in &report.warnings {
-                tracing::warn!("/{}/: {w}", ep.name);
-            }
-            match manifest {
-                Some(m) => {
-                    tracing::info!(
-                        "/{}/: ready ({}, Maxima {} on {})",
-                        ep.name,
-                        report.status,
-                        m.maxima_version,
-                        m.lisp
-                    );
-                    let info = ImageInfo::from(&m);
-                    app.endpoint_ready(&ep.name, m as Image, info, floor, report.warnings);
-                }
-                None => {
-                    let mut error = report.error.unwrap_or_else(|| "the build failed".into());
-                    if let Some(log) = &report.log {
-                        error.push_str(&format!(" (log: {log})"));
-                    }
-                    tracing::error!("/{}/: {error}", ep.name);
-                    app.endpoint_failed(&ep.name, error, report.warnings);
-                }
-            }
-        });
-    }
-    while tasks.join_next().await.is_some() {}
 }
 
 #[cfg(test)]

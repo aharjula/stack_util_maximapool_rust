@@ -136,6 +136,45 @@ States: `Building` → `Ready` | `Failed`; `Draining` during reload; removed →
 - Unchanged endpoints are untouched. New directories become new endpoints.
   Removed directories are drained and then return 404.
 
+Implementation (M6):
+
+- **Admin socket:** `admin_socket`, mode 0660, group `admin_group`, created in
+  the privileged setup. A socket file that still answers means another server
+  is running, which is an error; a stale file is replaced. The file is removed
+  on exit.
+- **Protocol:** one JSON request line per connection, `{"cmd":"status"}` or
+  `{"cmd":"reload","endpoints":[...]}`. Answers are NDJSON events: `started`,
+  `waiting`, `warning`, `error`, `endpoint` (`unchanged`, `settings-updated`,
+  `added`, `building`, `rebuilding`, `removed`), `ready`, `failed`, `status`,
+  and finally `done` with `ok`.
+- **Client:** `maximapool reload [endpoints] [--json]` prints the events (raw
+  with `--json`) and exits with `done.ok`. `maximapool status [--json]` shows
+  every endpoint in full, including protected ones. Both take `--socket`.
+- **Logging:** a reload continues if the client goes away. Every event is also
+  logged, with the requesting uid.
+- **One at a time:** reloads are serialised, and a reload sent during the
+  startup builds waits for them.
+- **Global config:** it is re-read on every reload. Settings fixed at start
+  keep their old values and are reported as an error (so the reload exits 1):
+  `listen`, `tls`, the paths, `admin_*`, `isolation`, `logging`, and the
+  limits the sandbox derives its rlimits from (`worker_memory_max`,
+  `worker_pids_max`, `max_request_timeout`, `build_timeout`). Everything else
+  applies at once: the Maxima binaries, `gnuplot`, the pool settings, the
+  queue and request defaults, `ready_max_age`, `max_concurrent_builds` and
+  `[debug]`.
+- **Deciding per endpoint:** the image fingerprint it would have now is
+  computed without building, using the same inputs as a build.
+  - Equal to the served image's fingerprint: `unchanged`, or
+    `settings-updated` if only auth, `max_request_timeout` or the floor
+    changed. Floors change without touching the workers.
+  - Different, or the endpoint is failed or building: rebuild.
+  - Cannot be computed (sources unreadable or unparsable, no usable Maxima):
+    `failed` at once.
+  - Every decision is applied before the first build starts, so no changed
+    endpoint serves its old image while others build.
+- **Recovery:** a reload after a fix finds the previous image on disk if the
+  fingerprint matches it again (`up-to-date`, no build).
+
 ## 5. Maxima discovery and version selection (Q13, Q14)
 
 - **Default binary fallback:**

@@ -7,12 +7,15 @@
 //!   endpoint builds and the HTTP server.
 //! * [`build`], [`sandbox_check`]: the offline commands.
 
+pub mod admin;
 pub mod app;
 pub mod auth;
 pub mod build;
+pub mod client;
 pub mod dumps;
 pub mod http;
 pub mod metrics;
+pub mod reload;
 pub mod sandbox_check;
 pub mod serve;
 pub mod tls;

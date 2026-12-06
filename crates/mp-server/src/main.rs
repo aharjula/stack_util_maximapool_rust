@@ -7,6 +7,8 @@
 //!   endpoint's image.
 //! * `sandbox-check`: report the active isolation layers and verify them.
 //! * `serve`: run the server.
+//! * `status`, `reload`: talk to a running server over its admin socket;
+//!   `reload` exits 0 only if every affected endpoint ends up ready.
 //!
 //! Exit code 0 means no errors were found.
 
@@ -15,7 +17,7 @@ use mp_config::{
     DEFAULT_CONFIG_PATH, GlobalConfig, MaximaBinaries, discover_endpoints,
     fingerprint_endpoint_sources, resolve_maxima_binaries,
 };
-use mp_server::{build, sandbox_check, serve};
+use mp_server::{build, client, sandbox_check, serve};
 use serde::Serialize;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -38,6 +40,27 @@ struct Cli {
 enum Command {
     /// Run the server: build or confirm the images and serve requests.
     Serve,
+    /// Show the state of a running server.
+    Status {
+        /// Admin socket; by default the one in the configuration.
+        #[arg(long)]
+        socket: Option<PathBuf>,
+        /// Print the status as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Make a running server re-read its configuration and bring endpoints
+    /// up to date; exits 0 only if every affected endpoint is ready.
+    Reload {
+        /// Endpoints to reload; all when none are given.
+        endpoints: Vec<String>,
+        /// Admin socket; by default the one in the configuration.
+        #[arg(long)]
+        socket: Option<PathBuf>,
+        /// Print the progress events as JSON lines.
+        #[arg(long)]
+        json: bool,
+    },
     /// Validate the configuration and the endpoint directories.
     Check {
         /// Print the report as JSON.
@@ -90,7 +113,32 @@ fn main() -> ExitCode {
         let Some(cfg) = load_config(&cli.config) else {
             return ExitCode::FAILURE;
         };
-        return serve::serve(cfg);
+        return serve::serve(cfg, &cli.config);
+    }
+    let socket = |explicit: &Option<PathBuf>| -> Option<PathBuf> {
+        match explicit {
+            Some(p) => Some(p.clone()),
+            None => load_config(&cli.config).map(|c| c.admin_socket),
+        }
+    };
+    match &cli.command {
+        Command::Status { socket: s, json } => {
+            let Some(path) = socket(s) else {
+                return ExitCode::FAILURE;
+            };
+            return client::status(&path, *json);
+        }
+        Command::Reload {
+            endpoints,
+            socket: s,
+            json,
+        } => {
+            let Some(path) = socket(s) else {
+                return ExitCode::FAILURE;
+            };
+            return client::reload(&path, endpoints, *json);
+        }
+        _ => {}
     }
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
@@ -100,7 +148,9 @@ fn main() -> ExitCode {
         )
         .init();
     match cli.command {
-        Command::Serve => unreachable!("handled above"),
+        Command::Serve | Command::Status { .. } | Command::Reload { .. } => {
+            unreachable!("handled above")
+        }
         Command::Check { json } => check(&cli.config, json),
         Command::SandboxCheck { json } => {
             let Some(cfg) = load_config(&cli.config) else {
