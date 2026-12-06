@@ -49,10 +49,13 @@ An endpoint is a directory below `endpoints_dir`, served as `/<name>/`.
 
 ```
 /etc/maximapool/endpoints/stack-4.9/
-    maximalocal.mac      from STACK's healthcheck page
     stack/               the qtype_stack directory (a copy or a symlink) of that STACK version
     endpoint.toml        optional: Maxima version or Lisp, libraries, auth, floor, spawner
+    maximalocal.mac      optional: STACK's own, from its healthcheck page
 ```
+
+Without `maximalocal.mac`, MaximaPool generates it from the STACK sources
+(STACK 3.5 and newer); `maximapool check` shows which endpoints do.
 
 Before starting the service, check the setup:
 
@@ -182,7 +185,7 @@ Separate uids, seccomp and rlimits still confine each worker.
 ### Smoke test
 
 ```sh
-sudo packaging/docker/smoke-test.sh /path/to/qtype_stack /path/to/maximalocal.mac
+sudo packaging/docker/smoke-test.sh /path/to/qtype_stack [/path/to/maximalocal.mac]
 ```
 
 The script builds the image, then checks both modes in turn: all layers, and default privileges.

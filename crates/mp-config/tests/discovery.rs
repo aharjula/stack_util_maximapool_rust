@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+use mp_config::discovery::Maximalocal;
 use mp_config::{Lisp, discover_endpoints, fingerprint_endpoint_sources};
 use std::fs;
 use std::path::Path;
@@ -53,19 +54,40 @@ fn discovers_good_and_broken_endpoints() {
     assert_eq!(staging.config.lisp, Some(Lisp::Gcl));
 
     let legacy = d.get("legacy").unwrap();
-    assert!(
-        legacy
-            .outcome
-            .as_ref()
-            .unwrap()
-            .maximalocal
-            .ends_with("stackmaxima.mac")
-    );
+    assert!(matches!(
+        &legacy.outcome.as_ref().unwrap().maximalocal,
+        Maximalocal::File(p) if p.ends_with("stackmaxima.mac")
+    ));
     assert_eq!(legacy.warnings.len(), 1);
 
     let problems = d.get("broken").unwrap().outcome.as_ref().unwrap_err();
     // maximalocal, settings.php, stack/stack/maxima, endpoint.toml
     assert_eq!(problems.len(), 4, "{problems:?}");
+    assert!(problems[0].contains("cannot be generated"), "{problems:?}");
+}
+
+#[test]
+fn maximalocal_is_generated_from_the_stack_sources_when_missing() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = make_endpoint(root.path(), "p");
+    fs::remove_file(dir.join("maximalocal.mac")).unwrap();
+    fs::create_dir_all(dir.join("stack/stack/cas")).unwrap();
+    for f in ["installhelper.class.php", "casstring.units.class.php"] {
+        fs::write(dir.join("stack/stack/cas").join(f), "<?php\n").unwrap();
+    }
+    let fp = || {
+        let d = discover_endpoints(root.path()).unwrap();
+        let src = d.get("p").unwrap().outcome.clone().unwrap();
+        assert!(matches!(src.maximalocal, Maximalocal::Generated { .. }));
+        fingerprint_endpoint_sources(&src).unwrap().finish()
+    };
+    let a = fp();
+    fs::write(
+        dir.join("stack/stack/cas/casstring.units.class.php"),
+        "<?php //\n",
+    )
+    .unwrap();
+    assert_ne!(a, fp());
 }
 
 #[test]

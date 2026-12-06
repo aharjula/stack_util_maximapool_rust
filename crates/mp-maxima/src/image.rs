@@ -66,6 +66,7 @@ use crate::rewrite::{
     rewrite_maximalocal,
 };
 use crate::stack_sources::stack_library_version;
+use mp_config::discovery::Maximalocal;
 use mp_config::fingerprint::fingerprint_endpoint_sources;
 use mp_config::{EndpointSource, Lisp};
 use mp_sandbox::{Isolation, Profile};
@@ -211,8 +212,36 @@ fn plan(req: &BuildRequest<'_>, warnings: &mut Vec<String>) -> Result<Plan, Buil
     let logs_dir = endpoint_state_dir(req.state_dir, &src.name).join("logs");
 
     // Inputs.
-    let maximalocal = std::fs::read_to_string(&src.maximalocal)
-        .map_err(io_err("cannot read", &src.maximalocal))?;
+    let maximalocal = match &src.maximalocal {
+        Maximalocal::File(p) => std::fs::read_to_string(p).map_err(io_err("cannot read", p))?,
+        Maximalocal::Generated {
+            installhelper,
+            units,
+        } => {
+            // Paths, platform, version, gnuplot and libraries are replaced
+            // by the rewrite below; what matters is the rest.
+            let libraries = crate::rewrite::DEFAULT_LIBRARIES.map(String::from);
+            let version = install.version.to_string();
+            let stack_maxima_dir = src.stack_maxima_dir.display().to_string();
+            let logs = logs_dir.display().to_string();
+            crate::maximalocal::generate_for(
+                installhelper,
+                units,
+                &crate::maximalocal::SiteSettings {
+                    stack_maxima_dir: &stack_maxima_dir,
+                    logs_dir: &logs,
+                    tmp_dir: "/tmp/",
+                    plots_dir: "/tmp/",
+                    platform: "server",
+                    maxima_version: &version,
+                    gnuplot: req.gnuplot,
+                    libraries: &libraries,
+                    generated: "by MaximaPool from the endpoint's STACK sources",
+                },
+            )
+            .map_err(|e| BuildError::new(e.to_string()))?
+        }
+    };
     let stackmaxima_path = src.stack_maxima_dir.join("stackmaxima.mac");
     let stackmaxima = std::fs::read_to_string(&stackmaxima_path)
         .map_err(io_err("cannot read", &stackmaxima_path))?;

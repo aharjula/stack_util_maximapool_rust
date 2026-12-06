@@ -19,6 +19,7 @@
 //! errors were found.
 
 use clap::{Parser, Subcommand};
+use mp_config::discovery::Maximalocal;
 use mp_config::{
     DEFAULT_CONFIG_PATH, GlobalConfig, MaximaBinaries, discover_endpoints,
     fingerprint_endpoint_sources, resolve_maxima_binaries,
@@ -115,6 +116,8 @@ struct EndpointReport {
     problems: Vec<String>,
     warnings: Vec<String>,
     source_fingerprint: Option<String>,
+    /// "supplied", or "generated" from the STACK sources.
+    maximalocal: Option<&'static str>,
 }
 
 fn main() -> ExitCode {
@@ -278,11 +281,41 @@ fn fill_report(cfg: &GlobalConfig, report: &mut Report) {
     for ep in discovery.endpoints {
         let mut problems = Vec::new();
         let mut fingerprint = None;
+        let mut maximalocal = None;
         match &ep.outcome {
-            Ok(src) => match fingerprint_endpoint_sources(src) {
-                Ok(b) => fingerprint = Some(b.finish().to_hex()),
-                Err(e) => problems.push(format!("cannot read sources: {e}")),
-            },
+            Ok(src) => {
+                match fingerprint_endpoint_sources(src) {
+                    Ok(b) => fingerprint = Some(b.finish().to_hex()),
+                    Err(e) => problems.push(format!("cannot read sources: {e}")),
+                }
+                maximalocal = Some(match &src.maximalocal {
+                    Maximalocal::File(_) => "supplied",
+                    Maximalocal::Generated {
+                        installhelper,
+                        units,
+                    } => {
+                        // The build fills in the real values; this only
+                        // proves that this STACK version can be generated.
+                        let site = mp_maxima::maximalocal::SiteSettings {
+                            stack_maxima_dir: "/",
+                            logs_dir: "/",
+                            tmp_dir: "/",
+                            plots_dir: "/",
+                            platform: "server",
+                            maxima_version: "5.0.0",
+                            gnuplot: "gnuplot",
+                            libraries: &[],
+                            generated: "",
+                        };
+                        if let Err(e) =
+                            mp_maxima::maximalocal::generate_for(installhelper, units, &site)
+                        {
+                            problems.push(e.to_string());
+                        }
+                        "generated"
+                    }
+                });
+            }
             Err(p) => problems.extend(p.iter().cloned()),
         }
         report.endpoints.push(EndpointReport {
@@ -292,6 +325,7 @@ fn fill_report(cfg: &GlobalConfig, report: &mut Report) {
             problems,
             warnings: ep.warnings,
             source_fingerprint: fingerprint,
+            maximalocal,
         });
     }
 }
@@ -318,6 +352,11 @@ fn print_text(r: &Report) {
         println!("endpoint /{}/ [{state}]  {}", ep.name, ep.dir);
         if let Some(fp) = &ep.source_fingerprint {
             println!("  sources: {}", &fp[..16]);
+        }
+        match ep.maximalocal {
+            Some("generated") => println!("  maximalocal.mac: generated from the STACK sources"),
+            Some(m) => println!("  maximalocal.mac: {m}"),
+            None => {}
         }
         for w in &ep.warnings {
             println!("  warning: {w}");

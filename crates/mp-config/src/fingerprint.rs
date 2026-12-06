@@ -141,7 +141,18 @@ fn collect(
 /// A builder primed with all user-supplied sources of an endpoint.
 pub fn fingerprint_endpoint_sources(src: &EndpointSource) -> std::io::Result<FingerprintBuilder> {
     let mut b = FingerprintBuilder::new();
-    b.file("maximalocal.mac", &src.maximalocal)?;
+    match &src.maximalocal {
+        crate::discovery::Maximalocal::File(p) => {
+            b.file("maximalocal.mac", p)?;
+        }
+        crate::discovery::Maximalocal::Generated {
+            installhelper,
+            units,
+        } => {
+            b.file("stack/stack/cas/installhelper.class.php", installhelper)?;
+            b.file("stack/stack/cas/casstring.units.class.php", units)?;
+        }
+    }
     b.file("stack/settings.php", &src.settings_php)?;
     b.tree("stack/stack/maxima", &src.stack_maxima_dir)?;
     Ok(b)

@@ -8,10 +8,11 @@
 //! ```text
 //! /etc/maximapool/maximapool.toml     the global configuration
 //! <endpoints_dir>/<name>/             one directory per endpoint, served at /<name>/
-//!     maximalocal.mac                 from the STACK installation's healthcheck page
 //!     stack/                          the STACK source tree (qtype_stack) of that version
 //!         settings.php                lists the Maxima versions STACK supports
 //!         stack/maxima/               STACK's Maxima library, stackmaxima.mac and the rest
+//!         stack/cas/                  the PHP that maximalocal.mac is generated from
+//!     maximalocal.mac                 optional: STACK's own, from its healthcheck page
 //!     endpoint.toml                   optional per-endpoint settings
 //! /var/lib/maximapool/                state: probe cache, images, calibration, debug dumps
 //! /run/maximapool/                    worker directories and the admin socket

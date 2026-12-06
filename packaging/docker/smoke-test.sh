@@ -4,7 +4,8 @@
 # CAP_SYS_ADMIN and no AppArmor profile), and Docker's default privileges
 # with the layers that need more turned off.
 #
-#   packaging/docker/smoke-test.sh <qtype_stack checkout> <maximalocal.mac>
+#   packaging/docker/smoke-test.sh <qtype_stack checkout> [maximalocal.mac]
+#   (without maximalocal.mac, the server generates it from the STACK sources)
 #
 # Needs docker (root or the docker group). Set SKIP_BUILD=1 to reuse the
 # image, IMAGE to name it, BUILD_ARGS for extra 'docker build' arguments,
@@ -12,7 +13,7 @@
 # from instead of downloading.
 set -u
 STACK=$(realpath "${1:?path to a qtype_stack checkout}")
-ML=$(realpath "${2:?path to a maximalocal.mac}")
+ML=${2:+$(realpath "$2")}
 IMAGE=${IMAGE:-maximapool:smoke}
 PORT=${PORT:-18090}
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
@@ -43,12 +44,14 @@ if [ -z "${SKIP_BUILD:-}" ]; then
   [ $rc = 0 ] || exit 1
 fi
 
-# The endpoint: the parts of STACK the server reads, and maximalocal.mac.
+# The endpoint: the parts of STACK the server reads, and maximalocal.mac if
+# one was given.
 EP="$WORK/endpoints/stack"
-mkdir -p "$EP/stack/stack"
+mkdir -p "$EP/stack/stack/cas"
 cp "$STACK/settings.php" "$EP/stack/"
 cp -r "$STACK/stack/maxima" "$EP/stack/stack/"
-cp "$ML" "$EP/maximalocal.mac"
+cp "$STACK/stack/cas/installhelper.class.php" "$STACK/stack/cas/casstring.units.class.php" "$EP/stack/stack/cas/"
+if [ -n "$ML" ]; then cp "$ML" "$EP/maximalocal.mac"; fi
 
 # A configuration for Docker's default privileges.
 docker run --rm --entrypoint cat "$IMAGE" /etc/maximapool/maximapool.toml > "$WORK/reduced.toml"

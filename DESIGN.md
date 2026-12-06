@@ -22,7 +22,8 @@ Decision references (Qn) point to the design interview that produced this docume
 ```
 /etc/maximapool/maximapool.toml      global config
 <endpoints_dir>/<name>/              one endpoint per directory  -> /<name>/
-    maximalocal.mac                  copied from STACK healthcheck page (alias: stackmaxima.mac, warns)
+    maximalocal.mac                  optional: from STACK's healthcheck page (alias: stackmaxima.mac, warns);
+                                     generated from stack/stack/cas/*.php when absent
     stack/stack/maxima/...           STACK source of the supported version
     stack/settings.php               source of supported Maxima versions
     endpoint.toml                    optional: version/lisp pin, libraries, gnuplot, auth, spawner, overrides
@@ -233,6 +234,13 @@ Rewritten:
   `stackmaxima.mac` (found via the `stack/stack/maxima` search path) plus the
   libraries.
 - Any other statement is kept, with a warning.
+
+Generating the file (added 2026-12-06): an endpoint without `maximalocal.mac`
+gets one generated from its STACK sources, without PHP (`mp_maxima::maximalocal`).
+- The site-dependent parts are replaced by the rewrite anyway. What is left comes from the code of that STACK version: the unit lists (three PHP arrays in `stack/cas/casstring.units.class.php`) and the literal plot options in `stack/cas/installhelper.class.php`. The template has been unchanged since STACK 4.1.
+- Verified against STACK's own PHP, run with stubbed Moodle functions, for every release tag: byte-identical (apart from the date line) for all 57 releases from 3.5 to the current development head. Releases before 3.5 have no unit definitions and are refused.
+- The generator refuses a STACK whose `installhelper.class.php` sets an unknown `STACK_SETUP` variable or lacks the template's markers, so a future change cannot silently produce a different file. `maximapool check` runs the generator and reports this.
+- A supplied file always takes precedence. When generating, the source fingerprint covers the two PHP files instead of `maximalocal.mac`.
 
 ## 7. Image building (Q15, Q31, Q32)
 

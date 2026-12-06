@@ -19,10 +19,12 @@
 //!    `stackmaxima.mac`, without running PHP.
 //! 3. [`select`]: choose the highest version that is both installed and
 //!    supported, preferring SBCL, then CLISP, then GCL.
-//! 4. [`rewrite`]: turn the endpoint's `maximalocal.mac` into the one the
+//! 4. [`maximalocal`]: unless the endpoint supplies STACK's
+//!    `maximalocal.mac`, generate it from the STACK sources, without PHP.
+//! 5. [`rewrite`]: turn the endpoint's `maximalocal.mac` into the one the
 //!    image is built from: paths pointing at the endpoint's STACK sources,
 //!    the selected version, gnuplot, and per-worker directories.
-//! 5. [`image`]: load it all into Maxima, save the image, and smoke-test the
+//! 6. [`image`]: load it all into Maxima, save the image, and smoke-test the
 //!    result; keep it under the state directory, named by its fingerprint.
 //!
 //! [`process`] runs these short-lived Maxima processes and [`version`]
@@ -32,6 +34,7 @@
 //! the same privileges as student code.
 
 pub mod image;
+pub mod maximalocal;
 pub mod probe;
 pub mod process;
 pub mod rewrite;

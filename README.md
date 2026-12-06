@@ -14,9 +14,8 @@ What it does:
   started from a saved image with STACK's Maxima library already loaded. A
   request costs only its own evaluation, not the seconds it takes to start
   Maxima and load STACK.
-- **Self-built images.** It builds those images itself, from a copy of the
-  STACK source code and STACK's `maximalocal.mac`, and rebuilds them when
-  either changes.
+- **Self-built images.** It builds those images itself, from nothing more
+  than a copy of the STACK source code, and rebuilds them when it changes.
 - **Several STACK versions at once.** Each endpoint, `/<name>/`, serves one
   STACK version with the newest Maxima version that STACK supports.
 - **Self-tuning pools.** It sizes the pools itself from the request rates
@@ -112,17 +111,27 @@ An endpoint is a directory below `/etc/maximapool/endpoints`, served at
 
 ```text
 /etc/maximapool/endpoints/stack-4.9/
-    maximalocal.mac      from the STACK installation (see below)
     stack/               the qtype_stack directory of that STACK version: a copy or a symlink
     endpoint.toml        optional: pin a Maxima version or Lisp, set libraries,
                          authentication, the pool floor, the spawner
+    maximalocal.mac      optional, see below
 ```
 
-`maximalocal.mac` is the file STACK shows on its healthcheck page
-(*Site administration → Plugins → Question types → STACK → Healthcheck*).
-MaximaPool rewrites it for server use: the paths, the Maxima version,
-gnuplot and the per-process directories are its own. The units and other
-settings in the file are kept as STACK generated them.
+The STACK source code is all an endpoint needs. STACK configures its
+Maxima library through a file, `maximalocal.mac`, which a STACK site
+writes from PHP. MaximaPool generates the same file from the STACK source
+code, without PHP: the unit definitions and plot settings come from that
+STACK version's code. Everything that depends on the site (paths, Maxima
+version, gnuplot, per-process directories) is MaximaPool's own anyway.
+For every STACK release from 3.5 on, the generated file matches what
+STACK's own PHP writes. `maximapool check` reports for each endpoint
+whether its file is generated.
+
+To use a STACK site's own file instead, put it in the endpoint directory.
+It is the file STACK shows on its healthcheck page (*Site administration →
+Plugins → Question types → STACK → Healthcheck*). A supplied file always
+takes precedence. Releases older than 3.5 need one, and so would a future
+STACK whose file MaximaPool does not recognise; `check` says so.
 
 ### Checking and starting
 

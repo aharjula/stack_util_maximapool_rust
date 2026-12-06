@@ -7,14 +7,18 @@
 //!
 //! ```text
 //! <name>/
-//!     maximalocal.mac        (alias: stackmaxima.mac, with a warning)
-//!     endpoint.toml          (optional)
 //!     stack/settings.php
 //!     stack/stack/maxima/stackmaxima.mac
+//!     stack/stack/cas/installhelper.class.php     \ what maximalocal.mac is
+//!     stack/stack/cas/casstring.units.class.php   / generated from
+//!     maximalocal.mac        (optional; alias: stackmaxima.mac, with a warning)
+//!     endpoint.toml          (optional)
 //! ```
 //!
 //! `stack/` is the `qtype_stack` directory of the STACK version the endpoint
-//! serves, as a copy or a symbolic link. An endpoint with a valid name but
+//! serves, as a copy or a symbolic link. Without a supplied
+//! `maximalocal.mac`, the file is generated from that STACK version's own
+//! sources ([`Maximalocal::Generated`]); a supplied file is used as it is. An endpoint with a valid name but
 //! broken contents is still reported, with its problems, so that the server
 //! can answer its requests with a `500` and show the problems on its status
 //! page instead of answering `404`.
@@ -28,15 +32,36 @@ pub const MAXIMALOCAL_FILE: &str = "maximalocal.mac";
 pub const MAXIMALOCAL_ALIAS: &str = "stackmaxima.mac";
 pub const SETTINGS_PHP: &str = "stack/settings.php";
 pub const STACK_MAXIMA_DIR: &str = "stack/stack/maxima";
+/// STACK's PHP that writes `maximalocal.mac`; with [`STACK_UNITS_PHP`], what
+/// the file is generated from when it is not supplied.
+pub const STACK_INSTALLHELPER_PHP: &str = "stack/stack/cas/installhelper.class.php";
+/// STACK's unit definitions.
+pub const STACK_UNITS_PHP: &str = "stack/stack/cas/casstring.units.class.php";
 pub const STACK_MAXIMA_LIBRARY: &str = "stackmaxima.mac";
+
+/// Where an endpoint's `maximalocal.mac` comes from.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Maximalocal {
+    /// The file supplied in the endpoint directory (or its alias).
+    File(PathBuf),
+    /// Generated from the STACK sources: the PHP that writes the file
+    /// (`installhelper.class.php`) and the unit definitions
+    /// (`casstring.units.class.php`).
+    Generated {
+        /// `stack/stack/cas/installhelper.class.php`.
+        installhelper: PathBuf,
+        /// `stack/stack/cas/casstring.units.class.php`.
+        units: PathBuf,
+    },
+}
 
 /// The inputs of one endpoint, all checked to exist.
 #[derive(Debug, Clone, PartialEq)]
 pub struct EndpointSource {
     pub name: String,
     pub dir: PathBuf,
-    /// The user-supplied `maximalocal.mac` (or its alias).
-    pub maximalocal: PathBuf,
+    /// The supplied `maximalocal.mac`, or what to generate it from.
+    pub maximalocal: Maximalocal,
     pub settings_php: PathBuf,
     /// `stack/stack/maxima`, the STACK Maxima library.
     pub stack_maxima_dir: PathBuf,
@@ -120,11 +145,34 @@ fn inspect_endpoint(name: String, dir: PathBuf) -> DiscoveredEndpoint {
             ));
             Some(alias)
         }
-        (false, false) => {
-            problems.push(format!(
-                "missing {MAXIMALOCAL_FILE} (copy it from STACK's healthcheck page)"
-            ));
-            None
+        (false, false) => None,
+    };
+    // Without a supplied file, it is generated from the STACK sources.
+    let maximalocal = match maximalocal {
+        Some(p) => Some(Maximalocal::File(p)),
+        None => {
+            let installhelper = dir.join(STACK_INSTALLHELPER_PHP);
+            let units = dir.join(STACK_UNITS_PHP);
+            let missing: Vec<&str> = [
+                (STACK_INSTALLHELPER_PHP, &installhelper),
+                (STACK_UNITS_PHP, &units),
+            ]
+            .iter()
+            .filter(|(_, p)| !p.is_file())
+            .map(|(n, _)| *n)
+            .collect();
+            if missing.is_empty() {
+                Some(Maximalocal::Generated {
+                    installhelper,
+                    units,
+                })
+            } else {
+                problems.push(format!(
+                    "missing {MAXIMALOCAL_FILE}, which cannot be generated without {}                      (supply the file from STACK's healthcheck page, or the complete STACK sources)",
+                    missing.join(" and ")
+                ));
+                None
+            }
         }
     };
 
