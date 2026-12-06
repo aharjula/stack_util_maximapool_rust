@@ -114,6 +114,8 @@ docker build -f packaging/docker/Dockerfile -t maximapool \
 
 Maxima is built from source for every listed version and Lisp, which takes a while. The default Lisps are SBCL and CLISP.
 
+**Source tarballs:** the build downloads each version from SourceForge. To use tarballs you already have instead, put them in `packaging/docker/sources/` as `maxima-<version>.tar.gz`.
+
 **GCL is not in the image by default.**
 - **Why:** GCL calls `personality()` (`ADDR_NO_RANDOMIZE`, `READ_IMPLIES_EXEC`), and Docker's default seccomp profile refuses those flags, so GCL segfaults at its first start.
 - **What it needs:** a seccomp profile that allows those calls, `--security-opt seccomp=unconfined` or your own, both while building the image and when running it.

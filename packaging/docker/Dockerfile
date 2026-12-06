@@ -42,10 +42,16 @@ RUN case " ${MAXIMA_LISPS} " in *" gcl "*) \
         echo "Build without gcl in MAXIMA_LISPS, or with a builder that allows them (see packaging/README.md)." >&2; \
         exit 1; };; \
     esac
+# Tarballs in packaging/docker/sources/ are used instead of downloading.
+COPY packaging/docker/sources/ /sources/
 RUN set -eux; \
     for v in ${MAXIMA_VERSIONS}; do \
-      curl -fsSL -o /tmp/maxima.tar.gz \
-        "https://sourceforge.net/projects/maxima/files/Maxima-source/${v}-source/maxima-${v}.tar.gz/download"; \
+      if [ -f /sources/maxima-${v}.tar.gz ]; then \
+        cp /sources/maxima-${v}.tar.gz /tmp/maxima.tar.gz; \
+      else \
+        curl -fsSL --retry 5 --retry-all-errors --retry-delay 10 -o /tmp/maxima.tar.gz \
+          "https://sourceforge.net/projects/maxima/files/Maxima-source/${v}-source/maxima-${v}.tar.gz/download"; \
+      fi; \
       mkdir /tmp/maxima; \
       tar -xzf /tmp/maxima.tar.gz -C /tmp/maxima --strip-components=1; \
       cd /tmp/maxima; \

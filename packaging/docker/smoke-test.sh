@@ -7,7 +7,9 @@
 #   packaging/docker/smoke-test.sh <qtype_stack checkout> <maximalocal.mac>
 #
 # Needs docker (root or the docker group). Set SKIP_BUILD=1 to reuse the
-# image, IMAGE to name it, BUILD_ARGS for extra 'docker build' arguments.
+# image, IMAGE to name it, BUILD_ARGS for extra 'docker build' arguments,
+# MAXIMA_SOURCES to a directory of maxima-<version>.tar.gz files to build
+# from instead of downloading.
 set -u
 STACK=$(realpath "${1:?path to a qtype_stack checkout}")
 ML=$(realpath "${2:?path to a maximalocal.mac}")
@@ -22,7 +24,19 @@ bad() { echo "  FAILED: $*"; fail=$((fail + 1)); }
 
 if [ -z "${SKIP_BUILD:-}" ]; then
   echo "== building $IMAGE"
-  docker build ${BUILD_ARGS:-} -f "$ROOT/packaging/docker/Dockerfile" -t "$IMAGE" "$ROOT" || exit 1
+  copied=()
+  if [ -n "${MAXIMA_SOURCES:-}" ]; then
+    for f in "$MAXIMA_SOURCES"/maxima-*.tar.gz; do
+      [ -e "$f" ] || continue
+      t="$ROOT/packaging/docker/sources/$(basename "$f")"
+      if [ ! -e "$t" ]; then cp "$f" "$t" && copied+=("$t"); fi
+      echo "using $(basename "$f")"
+    done
+  fi
+  docker build ${BUILD_ARGS:-} -f "$ROOT/packaging/docker/Dockerfile" -t "$IMAGE" "$ROOT"
+  rc=$?
+  for t in "${copied[@]}"; do rm -f "$t"; done
+  [ $rc = 0 ] || exit 1
 fi
 
 MOUNTS=(-v "$STACK:/etc/maximapool/endpoints/stack/stack:ro"
