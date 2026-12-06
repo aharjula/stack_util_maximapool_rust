@@ -1093,6 +1093,8 @@ fn launch<S: Spawner>(
                     }
                 }
             }
+            // Startups cut short by a shutdown are not failures.
+            let stopping = st.shutdown;
             match st.eps.get_mut(&name) {
                 Some(ep) => {
                     ep.starting = ep.starting.saturating_sub(1);
@@ -1114,6 +1116,9 @@ fn launch<S: Spawner>(
                             ep.deliver(w, memory, now);
                         }
                         Ok(w) => victims.push(w),
+                        Err(e) if stopping => {
+                            tracing::debug!("endpoint {name}: startup cut short by shutdown: {e}");
+                        }
                         Err(e) if ep.generation == generation => {
                             ep.failures += 1;
                             let backoff =
