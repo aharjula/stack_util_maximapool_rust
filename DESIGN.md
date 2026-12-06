@@ -63,6 +63,37 @@ Compatible with STACK's `connector.server.class.php` and goemaxima.
 - Optional per-endpoint HTTP Basic auth (argon2/bcrypt hashes in `endpoint.toml`);
   covers that endpoint's status page as well (Q25).
 
+Details settled in M5:
+
+- **Request parsing:** the body is parsed as urlencoded whatever the
+  `Content-Type`; query parameters are a fallback, and the first occurrence of a
+  field wins. A missing or empty `input` gives `400`. `timeout` may be
+  fractional (STACK computes it from seconds); if it is not a non-negative
+  number, the response is `400`, as in goemaxima.
+- **Per-endpoint limit:** `max_request_timeout` in `endpoint.toml` overrides
+  the global cap.
+- **Body limit:** request bodies are limited to 16 MiB.
+- **`500` bodies** are generic. Build errors are shown on the status page, never
+  to the client.
+- **`503`** carries `Retry-After: 10`.
+- **Zip:** the zip entries are stored, not compressed. Plots in
+  subdirectories keep their relative path.
+- **`401`** carries `WWW-Authenticate: Basic realm="maximapool /<name>/"`, which
+  STACK's `CURLAUTH_ANY` needs to choose Basic. curl first sends each request
+  without credentials, so with authentication every STACK request costs one
+  extra `401` (counted as `unauthorized`).
+- **Password hashes:** they are checked when the endpoint is registered; an
+  unknown format makes the endpoint fail. Successful verifications are
+  remembered in memory, keyed by a SHA-256 of user, password and hash, because
+  argon2 or bcrypt on every request would cost tens of milliseconds of CPU each.
+- **Health check:** `?health=1` works with or without the trailing slash and
+  requires authentication if the endpoint has it. Like goemaxima, it writes a
+  file in the worker's directory and prints it back, and it is not counted as a
+  request.
+- **`/readyz`** returns `503` when there are no endpoints at all.
+- **Logging:** a successful request is logged at debug level and any other at
+  info level, with status, timeout and duration but never the input.
+
 ### Read-only GET pages (Q8, Q33, Q34)
 
 - `GET /` — overview of all endpoints; auth-protected endpoints show only name + state.
@@ -85,6 +116,12 @@ States: `Building` → `Ready` | `Failed`; `Draining` during reload; removed →
 - If the build fails, all queued and subsequent requests for that endpoint get
   `500` immediately until a successful reload.
 - Build errors are logged at startup.
+
+### Stopping
+- On SIGTERM or SIGINT the server stops accepting connections. In-flight
+  requests (including queued ones) get up to 60 s to finish, then the ready
+  workers are killed. Worker directories left behind by a crash are removed at
+  the next start (`<endpoint>-<pid>-<n>` whose server pid is gone).
 
 ### Reload (Q6, Q7, Q17, Q18)
 - Triggered only through the admin Unix socket (`/run/maximapool/admin.sock`,
@@ -276,10 +313,20 @@ Limits per profile:
 
 The server needs `CAP_SETUID`, `CAP_SETGID`, `CAP_CHOWN`, `CAP_KILL`,
 `CAP_DAC_OVERRIDE` and `CAP_FOWNER` for separate uids, and `CAP_SYS_ADMIN`
-for namespaces. In practice it runs as root; dropping the other capabilities
-is part of milestone 5. Worker uids must be able to traverse to `state_dir`,
-`tmp_dir` and the endpoint directories (o+x on every ancestor), which `build`
-and `sandbox-check` verify.
+for namespaces. In practice it runs as root. `maximapool serve` does its
+privileged setup while still single-threaded: cgroups, directories, binding the
+port, and reading the TLS key. It then keeps only the capabilities the active
+layers need: the bounding set is reduced (with `CAP_SETPCAP`), the ambient and
+inheritable sets are cleared, and the effective and permitted sets are reduced.
+Only then does the async runtime start, and its threads inherit the reduced
+sets. The status page lists the capabilities kept.
+
+Resource limits are applied after the worker ids are set, so they can only be
+lowered: a configured value above the server's own hard limit becomes that hard
+limit. Worker uids must be able to traverse to `state_dir`, `tmp_dir` and the
+endpoint directories (o+x on every ancestor), which `build`, `serve` and
+`sandbox-check` verify. `tmp_dir` is mode 0711, so workers can reach their own
+directory without listing the others.
 
 ## 10. Pool controller (Q5, Q22, Q28, Q29, Q30)
 
@@ -331,7 +378,11 @@ Implementation details (M4, `mp-pool`):
   remaining budget.
 - **Failures:** a failed startup backs off exponentially (2 s … 30 s) and is
   shown in the status (`last_spawn_error`).
-- **Calibration:** batch timings are not used for the startup statistics,
+- **Calibration:** each batch size is measured 3 times, and the median is taken
+  over all samples. A step counts as a slowdown only if it is ≥15% slower **and**
+  at least 5 ms slower. With images that start in about 25 ms, single batches
+  differed by more than 15% from jitter alone. The same 5 ms allowance applies
+  to the AIMD cut. Batch timings are not used for the startup statistics,
   because the batches are oversubscribed on purpose. The baseline is the median
   of the first 5 normal startups after an image (re)load. The result goes to
   `<state_dir>/calibration.json`; when that file exists, the saved limit is used
@@ -356,7 +407,10 @@ Implementation details (M4, `mp-pool`):
 - Maxima inputs and outputs are never logged by default. They are personal data
   (student answers).
 - Opt-in debug: dump failed or timed-out requests to the state dir, with
-  count/age retention.
+  count/age retention. Each dump is a private (0600) JSON file in
+  `<state_dir>/debug-dumps/`, holding the endpoint, outcome, timeout,
+  `URL_BASE`, input and output.
+- `[logging] level` is a `tracing` filter; `RUST_LOG` overrides it.
 
 ## 12. SBCL fork spawner — v1.1 (Q26)
 
@@ -390,8 +444,12 @@ stack_util_maximapool_rust/
   that is enforced, the cgroup path, an OOM kill that is noticed, and `kill()`
   reaching background processes. The same checks run in the test suite, in
   `maximapool sandbox-check`, and later against the SBCL fork spawner.
-- Protocol compatibility: run STACK's `connector.server.class.php` response
-  parsing against our responses.
+- Protocol compatibility: `mp-server/tests/protocol.rs` sends STACK-encoded
+  requests to the real router with a fake spawner. It checks statuses, content
+  types, the zip layout, timeouts, authentication and queueing.
+  `tests/real_server.rs` (ignored) runs the `maximapool serve` binary against a
+  real Maxima with raw HTTP requests. Manually checked as well: `curl --anyauth`
+  as STACK uses it, and TLS with a self-signed certificate.
 
 ## 14. Packaging (Q37)
 

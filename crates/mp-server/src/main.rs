@@ -6,17 +6,16 @@
 //! * `build`: probe the Maxima binaries and build (or confirm) each
 //!   endpoint's image.
 //! * `sandbox-check`: report the active isolation layers and verify them.
+//! * `serve`: run the server.
 //!
 //! Exit code 0 means no errors were found.
-
-mod build;
-mod sandbox_check;
 
 use clap::{Parser, Subcommand};
 use mp_config::{
     DEFAULT_CONFIG_PATH, GlobalConfig, MaximaBinaries, discover_endpoints,
     fingerprint_endpoint_sources, resolve_maxima_binaries,
 };
+use mp_server::{build, sandbox_check, serve};
 use serde::Serialize;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -37,6 +36,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Run the server: build or confirm the images and serve requests.
+    Serve,
     /// Validate the configuration and the endpoint directories.
     Check {
         /// Print the report as JSON.
@@ -85,6 +86,12 @@ struct EndpointReport {
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
+    if let Command::Serve = cli.command {
+        let Some(cfg) = load_config(&cli.config) else {
+            return ExitCode::FAILURE;
+        };
+        return serve::serve(cfg);
+    }
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
         .with_env_filter(
@@ -93,6 +100,7 @@ fn main() -> ExitCode {
         )
         .init();
     match cli.command {
+        Command::Serve => unreachable!("handled above"),
         Command::Check { json } => check(&cli.config, json),
         Command::SandboxCheck { json } => {
             let Some(cfg) = load_config(&cli.config) else {

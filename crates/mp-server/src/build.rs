@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! `maximapool build`: probe binaries, select installations and build images.
 //!
-//! Endpoints are built one after another here; the server (milestone 5)
-//! schedules builds with `limits.max_concurrent_builds`.
+//! The CLI builds endpoints one after another; the server runs
+//! [`Builder::build_endpoint`] concurrently, up to
+//! `limits.max_concurrent_builds` at a time.
 
 use mp_config::binaries::find_in_path;
-use mp_config::{GlobalConfig, discover_endpoints, resolve_maxima_binaries};
-use mp_maxima::image::{BuildOutcome, BuildRequest, ensure_image};
+use mp_config::{DiscoveredEndpoint, GlobalConfig, discover_endpoints, resolve_maxima_binaries};
+use mp_maxima::image::{BuildOutcome, BuildRequest, Manifest, ensure_image};
 use mp_maxima::probe::{BinaryProbe, probe_all};
 use mp_maxima::select::select_installation;
 use mp_maxima::stack_sources::supported_maxima_versions;
@@ -101,48 +102,114 @@ pub async fn build(cfg: &GlobalConfig, only: &[String], force: bool) -> BuildSum
     };
     s.warnings.extend(sandbox.warnings().iter().cloned());
 
-    let bins = resolve_maxima_binaries(cfg);
-    s.warnings.extend(bins.warnings);
-    s.errors.extend(bins.errors);
-    let binary_paths = bins
-        .binaries
-        .map(|b| b.paths().to_vec())
-        .unwrap_or_default();
-
-    if let Err(e) = std::fs::create_dir_all(&cfg.state_dir) {
-        s.errors.push(format!(
-            "cannot create state_dir {}: {e}",
-            cfg.state_dir.display()
-        ));
+    let Some(builder) = Builder::prepare(
+        cfg,
+        sandbox,
+        &mut s.errors,
+        &mut s.warnings,
+        &mut s.installations,
+    )
+    .await
+    else {
         return s;
-    }
-    if sandbox.active().separate_uids {
-        let blocked = mp_sandbox::untraversable_ancestors(&cfg.state_dir);
-        if !blocked.is_empty() {
-            s.errors.push(format!(
-                "worker uids cannot reach state_dir {}: no 'x' permission for others on {}",
-                cfg.state_dir.display(),
-                blocked
-                    .iter()
-                    .map(|p| p.display().to_string())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ));
-            return s;
-        }
-    }
-    let probes = probe(&binary_paths, &cfg.state_dir, &sandbox, &mut s).await;
-
+    };
     for ep in selected {
+        if let Ok(src) = &ep.outcome {
+            match builder.selection(src) {
+                Ok((v, l)) => eprintln!("checking /{}/ (Maxima {v} on {l}) ...", ep.name),
+                Err(_) => eprintln!("checking /{}/ ...", ep.name),
+            }
+        }
+        s.endpoints.push(builder.build_endpoint(ep, force).await.0);
+    }
+    s
+}
+
+/// What building needs once per run: the sandbox and the probed binaries.
+pub struct Builder {
+    cfg: GlobalConfig,
+    sandbox: Sandbox,
+    probes: Vec<BinaryProbe>,
+}
+
+impl Builder {
+    /// Checks the state directory and probes the Maxima binaries. Problems
+    /// that make every build impossible are errors (and give `None`).
+    pub async fn prepare(
+        cfg: &GlobalConfig,
+        sandbox: Sandbox,
+        errors: &mut Vec<String>,
+        warnings: &mut Vec<String>,
+        installations: &mut Vec<String>,
+    ) -> Option<Builder> {
+        let bins = resolve_maxima_binaries(cfg);
+        warnings.extend(bins.warnings);
+        errors.extend(bins.errors);
+        let binary_paths = bins
+            .binaries
+            .map(|b| b.paths().to_vec())
+            .unwrap_or_default();
+
+        if let Err(e) = std::fs::create_dir_all(&cfg.state_dir) {
+            errors.push(format!(
+                "cannot create state_dir {}: {e}",
+                cfg.state_dir.display()
+            ));
+            return None;
+        }
+        if sandbox.active().separate_uids {
+            let blocked = mp_sandbox::untraversable_ancestors(&cfg.state_dir);
+            if !blocked.is_empty() {
+                errors.push(format!(
+                    "worker uids cannot reach state_dir {}: no 'x' permission for others on {}",
+                    cfg.state_dir.display(),
+                    blocked
+                        .iter()
+                        .map(|p| p.display().to_string())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ));
+                return None;
+            }
+        }
+        let probes = probe(
+            &binary_paths,
+            &cfg.state_dir,
+            &sandbox,
+            errors,
+            warnings,
+            installations,
+        )
+        .await;
+        Some(Builder {
+            cfg: cfg.clone(),
+            sandbox,
+            probes,
+        })
+    }
+
+    /// The Maxima version and Lisp an endpoint would be built with.
+    pub fn selection(&self, src: &mp_config::EndpointSource) -> Result<(String, String), String> {
+        let text = std::fs::read_to_string(&src.settings_php).map_err(|e| e.to_string())?;
+        let supported = supported_maxima_versions(&text).map_err(|e| e.to_string())?;
+        let p = select_installation(&self.probes, &supported, &src.config)?;
+        Ok((p.version.to_string(), p.lisp.to_string()))
+    }
+
+    /// Builds (or confirms) one endpoint's image.
+    pub async fn build_endpoint(
+        &self,
+        ep: &DiscoveredEndpoint,
+        force: bool,
+    ) -> (EndpointBuild, Option<Manifest>) {
+        let cfg = &self.cfg;
         let src = match &ep.outcome {
             Ok(src) => src,
             Err(problems) => {
-                s.endpoints.push(EndpointBuild::failed(
-                    &ep.name,
-                    problems.join("; "),
-                    ep.warnings.clone(),
-                ));
-                continue;
+                return (
+                    EndpointBuild::failed(&ep.name, problems.join("; "), ep.warnings.clone()),
+                    None,
+                );
             }
         };
         let mut warnings = ep.warnings.clone();
@@ -151,19 +218,11 @@ pub async fn build(cfg: &GlobalConfig, only: &[String], force: bool) -> BuildSum
             .and_then(|t| supported_maxima_versions(&t).map_err(|e| e.to_string()))
         {
             Ok(v) => v,
-            Err(e) => {
-                s.endpoints
-                    .push(EndpointBuild::failed(&ep.name, e, warnings));
-                continue;
-            }
+            Err(e) => return (EndpointBuild::failed(&ep.name, e, warnings), None),
         };
-        let install = match select_installation(&probes, &supported, &src.config) {
+        let install = match select_installation(&self.probes, &supported, &src.config) {
             Ok(p) => p,
-            Err(e) => {
-                s.endpoints
-                    .push(EndpointBuild::failed(&ep.name, e, warnings));
-                continue;
-            }
+            Err(e) => return (EndpointBuild::failed(&ep.name, e, warnings), None),
         };
         let gnuplot_cmd = src.config.gnuplot.as_deref().unwrap_or(&cfg.gnuplot);
         let gnuplot = resolve_gnuplot(gnuplot_cmd, &mut warnings);
@@ -175,18 +234,14 @@ pub async fn build(cfg: &GlobalConfig, only: &[String], force: bool) -> BuildSum
             build_timeout: cfg.limits.build_timeout,
             smoke_timeout: SMOKE_TIMEOUT,
             force,
-            isolation: &sandbox,
+            isolation: &self.sandbox,
         };
-        eprintln!(
-            "checking /{}/ (Maxima {} on {}) ...",
-            ep.name, install.version, install.lisp
-        );
         let report = ensure_image(&req).await;
         warnings.extend(report.warnings);
-        s.endpoints.push(match report.outcome {
+        match report.outcome {
             Ok(outcome) => {
-                let m = outcome.manifest();
-                EndpointBuild {
+                let m = outcome.manifest().clone();
+                let b = EndpointBuild {
                     name: ep.name.clone(),
                     status: match outcome {
                         BuildOutcome::Built(_) => "built",
@@ -199,29 +254,30 @@ pub async fn build(cfg: &GlobalConfig, only: &[String], force: bool) -> BuildSum
                     lisp: Some(m.lisp.to_string()),
                     image: Some(m.image_dir.display().to_string()),
                     build_seconds: Some(m.build_seconds),
-                }
+                };
+                (b, Some(m))
             }
             Err(e) => {
                 let mut b = EndpointBuild::failed(&ep.name, e.message, warnings);
                 b.log = e.log.map(|l| l.display().to_string());
-                b
+                (b, None)
             }
-        });
+        }
     }
-    s
 }
 
 async fn probe(
     binaries: &[std::path::PathBuf],
     state_dir: &Path,
     sandbox: &Sandbox,
-    s: &mut BuildSummary,
+    errors: &mut Vec<String>,
+    warnings: &mut Vec<String>,
+    installations: &mut Vec<String>,
 ) -> Vec<BinaryProbe> {
     let scratch = state_dir.join("probe-userdir");
     let _ = std::fs::remove_dir_all(&scratch);
     if let Err(e) = std::fs::create_dir_all(&scratch) {
-        s.errors
-            .push(format!("cannot create {}: {e}", scratch.display()));
+        errors.push(format!("cannot create {}: {e}", scratch.display()));
         return Vec::new();
     }
     let probes = probe_all(
@@ -233,9 +289,9 @@ async fn probe(
     )
     .await;
     for b in &probes {
-        s.errors.extend(b.errors.iter().cloned());
+        errors.extend(b.errors.iter().cloned());
         for p in &b.probes {
-            s.installations.push(format!(
+            installations.push(format!(
                 "Maxima {} on {} {} ({})",
                 p.version,
                 p.lisp,
@@ -244,7 +300,7 @@ async fn probe(
             ));
         }
         for (v, l) in &b.unsupported {
-            s.warnings.push(format!(
+            warnings.push(format!(
                 "{}: Maxima {v} on {l} is ignored; images can only be built for sbcl, clisp and gcl",
                 b.binary.display()
             ));
