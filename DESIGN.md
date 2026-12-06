@@ -1,6 +1,6 @@
 # MaximaPool (Rust) — Design
 
-Status: milestones 1–6 implemented and verified; milestone 7 (packaging) written, root verification in progress (see §15). Licence: GPL-3.0-or-later (all crates, SPDX headers).
+Status: milestones 1–7 implemented and verified (§15); next: milestone 8, the SBCL fork spawner. Licence: GPL-3.0-or-later (all crates, SPDX headers).
 
 A process pool of pre-started, sandboxed Maxima processes serving STACK's server
 connector protocol. Successor to `stack_util_maximapool` (Java) with automated
@@ -566,5 +566,5 @@ Milestone 7 verification (2026-12-06):
 - **systemd unit:**
   - With `User=root` and `NoNewPrivileges=yes` together, the server lost `CAP_SETUID`. `User=` is gone from the unit.
   - `ProtectHostname=yes` made every worker fail with EPERM (`sandbox-test/sandbox-diag.sh` bisected it). It is gone too.
-  - Still to confirm: a full run of `sandbox-test/systemd-check.sh`.
+  - Verified end to end with `sandbox-test/systemd-check.sh`: `Type=notify` readiness and status text, the 7 capabilities with no_new_privs and seccomp, the delegated cgroup with `supervisor/` and `workers/`, the admin socket for the admin group, `systemctl reload` (a broken endpoint fails the reload and leaves the service and other endpoints up), and a clean stop.
 - **Open:** the EPERM message does not say which sandbox step failed. Reporting the step from the forked child would make such failures diagnosable.
