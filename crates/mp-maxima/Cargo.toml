@@ -1,9 +1,20 @@
 [package]
 name = "mp-maxima"
-description = "MaximaPool: Maxima binary probing, maximalocal.mac rewriting and image building (milestone 2)."
+description = "MaximaPool: Maxima binary probing, maximalocal.mac rewriting and image building."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+mp-config.workspace = true
+stack_maxima_parser.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+tokio.workspace = true
+libc.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

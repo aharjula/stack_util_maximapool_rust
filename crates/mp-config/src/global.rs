@@ -30,6 +30,9 @@ pub struct GlobalConfig {
     pub admin_group: Option<String>,
     /// Maxima binaries. When empty, `maxima` from `PATH` is tried (with a warning).
     pub maxima: Vec<MaximaBinaryConfig>,
+    /// gnuplot used for plots; a bare name is looked up in `PATH`. Replaces
+    /// `GNUPLOT_CMD` from the endpoints' `maximalocal.mac`.
+    pub gnuplot: String,
     pub limits: LimitsConfig,
     pub pool: PoolConfig,
     pub isolation: IsolationConfig,
@@ -48,6 +51,7 @@ impl Default for GlobalConfig {
             admin_socket: PathBuf::from("/run/maximapool/admin.sock"),
             admin_group: None,
             maxima: Vec::new(),
+            gnuplot: "gnuplot".to_string(),
             limits: LimitsConfig::default(),
             pool: PoolConfig::default(),
             isolation: IsolationConfig::default(),
@@ -281,6 +285,9 @@ impl GlobalConfig {
             return Err(invalid(format!(
                 "pool.pooled_memory_share must be between 0 and 1 (exclusive), got {share}"
             )));
+        }
+        if self.gnuplot.trim().is_empty() {
+            return Err(invalid("gnuplot must not be empty".into()));
         }
         if self.pool.default_floor == 0 {
             return Err(invalid("pool.default_floor must be at least 1".into()));

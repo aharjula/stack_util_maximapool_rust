@@ -25,13 +25,14 @@ Decision references (Qn) point to the design interview that produced this docume
     maximalocal.mac                  copied from STACK healthcheck page (alias: stackmaxima.mac, warns)
     stack/stack/maxima/...           STACK source of the supported version
     stack/settings.php               source of supported Maxima versions
-    endpoint.toml                    optional: version/lisp pin, auth, overrides
+    endpoint.toml                    optional: version/lisp pin, libraries, auth, overrides
 /var/lib/maximapool/<name>/          state: images, manifests, rewritten .mac, calibration, debug dumps
 /run/maximapool/  (tmpfs)            worker temp dirs, admin socket
 ```
 
 Global config contains: listen address / TLS, `endpoints_dir`, `state_dir`,
-`tmp_dir`, Maxima binaries list, isolation layer toggles, worker uid range,
+`tmp_dir`, Maxima binaries list, gnuplot command (default `gnuplot` from
+`PATH`), isolation layer toggles, worker uid range,
 per-worker memory cap (default 1 GiB) and pids cap, pooled-memory share (default
 50%), queue wait limit (default 60 s), max request timeout (default 30 s),
 ready-process max age (default 1 h), per-endpoint floor default (10), debug dump
@@ -130,29 +131,59 @@ before parsing. A parse failure fails the build with a clear error; there is no
 regex fallback.
 
 Rewritten:
-- `file_search_maxima` / `file_search_lisp` entries point to
-  `<endpoint>/stack/stack/maxima/` and the state-dir logs path.
-- `MAXIMA_PLATFORM` is forced to `"server"`.
-- `MAXIMA_VERSION_NUM_EXPECTED` / `MAXIMA_VERSION_EXPECTED` are set to the
-  version actually selected.
-- `maxima_tempdir`, `IMAGE_DIR` and `URL_BASE` are neutralised in the image and
-  set per process at spawn (see §8).
-- The trailing `load("stackmaxima.mac")` vs `STACK_SETUP(true)` is chosen by the
-  server per phase (build vs run), as STACK's installhelper does.
+- `file_search_maxima` / `file_search_lisp` entries are replaced by ours,
+  pointing to `<endpoint>/stack/stack/maxima/` and `<state>/<endpoint>/logs/`.
+- Inside `STACK_SETUP`:
+  - `MAXIMA_PLATFORM` is forced to `"server"`.
+  - `MAXIMA_VERSION_NUM_EXPECTED` / `MAXIMA_VERSION_EXPECTED` are set to the
+    version actually selected.
+  - `GNUPLOT_CMD` is set to the global `gnuplot` setting.
+  - `URL_BASE` is forced to `"!ploturl!"`.
+  - `maxima_tempdir` / `IMAGE_DIR` become calls `MAXIMAPOOL_WORK_DIR()` /
+    `MAXIMAPOOL_OUTPUT_DIR()`. These are **functions**, not variables, because
+    `stack_reset` in `stackmaxima.mac` runs `kill(allbut [functions])`. Each
+    process gets them redefined, followed by `STACK_SETUP(true)` (see §8).
+  - Everything else, notably the units block, is kept byte for byte.
+- Trailing `load("stackmaxima.mac")`, `STACK_SETUP(true)` and the
+  "STACK-Maxima started" print are removed. The build phase adds its own loads.
+- Library loads (`load("stats")` etc.) are removed and collected. Files from an
+  optimised STACK install contain no library loads. For those, a warning says
+  that none are loaded unless `maxima_libraries` is set in `endpoint.toml`,
+  which always overrides the collected list.
+- Any other statement is kept, with a warning.
 
 ## 7. Image building (Q15, Q31, Q32)
 
 - Rebuild trigger: a content hash over the `stack/stack/maxima/**` tree,
-  `maximalocal.mac`, `settings.php`, the binary identity, the Lisp, and the
-  version of our rewrite logic. It is stored in a manifest beside the image.
-- Build steps follow `connectorhelper.class.php`. Load the build-phase
-  maximalocal (which loads `stackmaxima.mac` + libraries), then:
+  `maximalocal.mac`, `settings.php`, the binary identity (path, mtime, size),
+  the version, the Lisp and its version, the rewritten text, the libraries, and
+  the versions of our rewrite logic and manifest format. It is stored in a
+  manifest beside the image.
+- Build steps follow `connectorhelper.class.php`. Load
+  `maximalocal-build.mac`, which holds the directory functions, the rewritten
+  text, `load("stackmaxima.mac")`, the libraries, and a final marker print. A
+  missing marker means loading failed. The file name avoids a second dot,
+  because Maxima's `load()` then picks the Lisp loader. Then:
   - SBCL: `:lisp (sb-ext:save-lisp-and-die "<img>" :toplevel #'cl-user::run :executable t)`; run `<img>`.
   - GCL: `:lisp (si::save-system "<img>")`; run `<img> -eval '(cl-user::run)'`.
   - CLISP: `:lisp (ext:saveinitmem "<img>.mem" :init-function #'user::run)`; run `<lisp.run> -q -M <img>.mem`.
 - Builds run under the same isolation as workers (own uid and cgroup, no network).
   Timeout 5 min. At most 2 concurrent builds; endpoints with queued requests go first.
-- New images are built into a fresh path. The manifest is written last.
+- Probing and builds set `MAXIMA_USERDIR` to an empty directory, so a user's
+  `maxima-init.mac` cannot interfere. The image's run environment uses its own
+  empty `userdir/`.
+- Probe results are cached in `<state>/probe-cache.json`, keyed by binary path,
+  mtime and size. Failed probes are not cached.
+- State layout per endpoint: `images/<fp16>-<millis>/` holds
+  `maximalocal-build.mac`, `build.log`, `smoke.log`, `userdir/`,
+  `maxima-image[.mem]` and `manifest.json`, which is written last.
+  `current -> images/...` is switched atomically by renaming a new symlink over
+  it. Older images are then deleted; running processes keep their unlinked
+  files. The most recent failure is kept in `images/failed/` with its logs.
+- An exclusive `flock` on `<state>/<endpoint>/.lock` prevents concurrent builds
+  of one endpoint.
+- `maximapool build [endpoint...] [--force] [--json]` runs all of this from the
+  CLI (endpoints one after another).
 - Smoke test, all of which must pass for `Ready`:
   - The image starts.
   - `MAXIMA_VERSION_STR` matches the selected version.
@@ -165,8 +196,8 @@ Rewritten:
 - `Spawner` trait. v1 is the exec spawner. v1.1 adds the SBCL fork spawner (§12).
 - Spawn: the worker uid from the pool. Fresh `<tmp>/<id>/{work,output}` owned by
   that uid. cwd = the temp dir. Isolation applied (§9).
-- Readiness: send `maxima_tempdir:"…/work/"$ IMAGE_DIR:"…/output/"$`, then print
-  a random **startup nonce**. The process is ready when the nonce appears.
+- Readiness: send `MAXIMAPOOL_WORK_DIR():="…/work/"$ MAXIMAPOOL_OUTPUT_DIR():="…/output/"$ STACK_SETUP(true)$`
+  (from the manifest's process setup), then print a random **startup nonce**. The process is ready when the nonce appears.
 - Execution: optional `URL_BASE…$`, then the input, then a fresh random
   **completion nonce** print, then close stdin. The output is everything up to the
   nonce. Completion is when the nonce appears or the process exits.

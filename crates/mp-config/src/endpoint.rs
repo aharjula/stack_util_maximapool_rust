@@ -16,6 +16,10 @@ pub struct EndpointConfig {
     pub maxima_version: Option<String>,
     /// Pin a Lisp instead of preferring SBCL > CLISP > GCL.
     pub lisp: Option<Lisp>,
+    /// Maxima libraries to load (e.g. `["stats", "distrib"]`). By default the
+    /// `load(...)` lines of `maximalocal.mac` are used; files from an
+    /// optimised STACK install do not have them, so set this for those.
+    pub maxima_libraries: Option<Vec<String>>,
     /// Minimum ready processes for this endpoint; overrides `pool.default_floor`.
     pub floor: Option<u32>,
     /// Overrides `limits.max_request_timeout` for this endpoint.
@@ -56,6 +60,11 @@ impl EndpointConfig {
             && !is_version_like(v)
         {
             return Err(format!("maxima_version '{v}' is not of the form 5.47.0"));
+        }
+        for lib in self.maxima_libraries.iter().flatten() {
+            if lib.is_empty() || !lib.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+                return Err(format!("maxima_libraries: '{lib}' is not a library name"));
+            }
         }
         if self.floor == Some(0) {
             return Err("floor must be at least 1".into());
@@ -119,6 +128,7 @@ mod tests {
             maxima_version = "5.47.0"
             lisp = "sbcl"
             floor = 3
+            maxima_libraries = ["stats", "distrib"]
             max_request_timeout = "10s"
             [auth.users]
             stack = "$argon2id$v=19$m=19456,t=2,p=1$c2FsdA$aGFzaA"
@@ -138,6 +148,7 @@ mod tests {
             "maxima_version = \"latest\"",
             "lisp = \"ecl\"",
             "floor = 0",
+            "maxima_libraries = [\"../x\"]",
             "[auth.users]\nstack = \"secret\"",
             "[auth]\nusers = {}",
             "unknown = 1",

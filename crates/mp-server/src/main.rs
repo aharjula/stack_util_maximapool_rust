@@ -1,9 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! The `maximapool` command.
 //!
-//! Milestone 1 provides `check`: load the configuration, resolve the Maxima
-//! binaries, discover endpoints and fingerprint their sources, without
-//! starting anything. Exit code 0 means no errors were found.
+//! * `check`: load the configuration, resolve the Maxima binaries, discover
+//!   endpoints and fingerprint their sources, without starting anything.
+//! * `build`: probe the Maxima binaries and build (or confirm) each
+//!   endpoint's image.
+//!
+//! Exit code 0 means no errors were found.
+
+mod build;
 
 use clap::{Parser, Subcommand};
 use mp_config::{
@@ -28,6 +33,17 @@ struct Cli {
 enum Command {
     /// Validate the configuration and the endpoint directories.
     Check {
+        /// Print the report as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Build the image of each endpoint whose sources or Maxima changed.
+    Build {
+        /// Endpoints to build; all when none are given.
+        endpoints: Vec<String>,
+        /// Rebuild even when the image is up to date.
+        #[arg(long)]
+        force: bool,
         /// Print the report as JSON.
         #[arg(long)]
         json: bool,
@@ -66,6 +82,30 @@ fn main() -> ExitCode {
         .init();
     match cli.command {
         Command::Check { json } => check(&cli.config, json),
+        Command::Build {
+            endpoints,
+            force,
+            json,
+        } => {
+            let cfg = match GlobalConfig::load(&cli.config) {
+                Ok(c) => c,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .expect("tokio runtime");
+            let summary = rt.block_on(build::build(&cfg, &endpoints, force));
+            if json {
+                println!("{}", serde_json::to_string_pretty(&summary).expect("summary serialises"));
+            } else {
+                build::print_text(&summary);
+            }
+            if summary.failed() { ExitCode::FAILURE } else { ExitCode::SUCCESS }
+        }
     }
 }
 

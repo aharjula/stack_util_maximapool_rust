@@ -17,6 +17,9 @@ admin_socket = "/run/maximapool/admin.sock"
 # [[maxima]]
 # path = "/opt/maxima-5.47.0-sbcl/bin/maxima"
 
+# gnuplot used for plots; a bare name is looked up in PATH.
+gnuplot = "gnuplot"
+
 [limits]
 default_request_timeout = "3s"
 max_request_timeout = "30s"

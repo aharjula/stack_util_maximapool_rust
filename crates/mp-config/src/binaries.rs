@@ -84,7 +84,8 @@ pub fn resolve_with_path(cfg: &GlobalConfig, path_var: Option<&OsStr>) -> Binary
     res
 }
 
-fn find_in_path(name: &str, path_var: Option<&OsStr>) -> Option<PathBuf> {
+/// Finds an executable `name` in the directories of `path_var`.
+pub fn find_in_path(name: &str, path_var: Option<&OsStr>) -> Option<PathBuf> {
     std::env::split_paths(path_var?)
         .filter(|dir| !dir.as_os_str().is_empty())
         .map(|dir| dir.join(name))
