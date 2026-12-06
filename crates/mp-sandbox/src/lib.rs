@@ -65,6 +65,31 @@ pub trait Isolation: Send + Sync {
         profile: &Profile,
         writable: &[PathBuf],
     ) -> std::io::Result<Box<dyn Confinement>>;
+
+    /// The same confinement for a process that a fork spawner's mother
+    /// starts: instead of preparing a command, it returns the plan for the
+    /// mother's child to run, which must start in `cwd`.
+    fn confine_fork(
+        &self,
+        profile: &Profile,
+        writable: &[PathBuf],
+        cwd: &Path,
+    ) -> std::io::Result<(Box<dyn Confinement>, ForkPlan)>;
+}
+
+/// What a fork spawner's mother is given for one child.
+#[derive(Debug)]
+pub struct ForkPlan {
+    /// The operations as an s-expression; descriptors are named by their
+    /// index in `fds`.
+    pub ops: String,
+    /// Descriptors to pass along with the plan. The first is the report
+    /// pipe: on failure the child writes the failed step's code to it.
+    pub fds: Vec<std::os::fd::OwnedFd>,
+    /// Environment to set in the child.
+    pub env: Vec<(String, String)>,
+    /// Working directory to start in.
+    pub cwd: PathBuf,
 }
 
 /// A confined process tree. Dropping it kills whatever is left, removes its
@@ -82,6 +107,21 @@ pub trait Confinement: Send + Sync {
     fn spawn_error(&self, e: std::io::Error) -> std::io::Error {
         e
     }
+    /// The sandbox step a fork spawner's child reported as failed, as
+    /// "what it does: why", if it reported one.
+    fn failed_step(&self) -> Option<String> {
+        None
+    }
+}
+
+fn home_env(writable: &[PathBuf]) -> Vec<(String, String)> {
+    writable
+        .first()
+        .map(|h| {
+            let h = h.to_string_lossy().into_owned();
+            vec![("HOME".to_string(), h.clone()), ("TMPDIR".to_string(), h)]
+        })
+        .unwrap_or_default()
 }
 
 /// No isolation at all, for tests and tools.
@@ -113,6 +153,24 @@ impl Isolation for NoIsolation {
             cmd.env("HOME", home).env("TMPDIR", home);
         }
         Ok(Box::new(Unconfined))
+    }
+
+    fn confine_fork(
+        &self,
+        _: &Profile,
+        writable: &[PathBuf],
+        cwd: &Path,
+    ) -> std::io::Result<(Box<dyn Confinement>, ForkPlan)> {
+        let pipe = ReportPipe::new()?;
+        Ok((
+            Box::new(Unconfined),
+            ForkPlan {
+                ops: "()".into(),
+                fds: vec![pipe.write],
+                env: home_env(writable),
+                cwd: cwd.to_path_buf(),
+            },
+        ))
     }
 }
 
@@ -432,6 +490,71 @@ impl Isolation for Sandbox {
         profile: &Profile,
         writable: &[PathBuf],
     ) -> std::io::Result<Box<dyn Confinement>> {
+        let cwd = cmd
+            .as_std()
+            .get_current_dir()
+            .map(std::path::absolute)
+            .transpose()?;
+        let (lease, plan, report) = self.prepare(profile, writable, cwd.as_deref())?;
+        for (k, v) in home_env(&lease.writable) {
+            cmd.env(k, v);
+        }
+        let ops = Arc::new(Ops {
+            ops: plan.ops(),
+            report: Some(report),
+        });
+        // SAFETY: Ops::apply only makes system calls on data prepared
+        // here, which is what is allowed between fork and exec.
+        unsafe {
+            cmd.pre_exec(move || ops.apply());
+        }
+        Ok(Box::new(lease))
+    }
+
+    fn confine_fork(
+        &self,
+        profile: &Profile,
+        writable: &[PathBuf],
+        cwd: &Path,
+    ) -> std::io::Result<(Box<dyn Confinement>, ForkPlan)> {
+        let cwd = std::path::absolute(cwd)?;
+        let (lease, plan, report) = self.prepare(profile, writable, Some(&cwd))?;
+        let ops = Ops {
+            ops: plan.ops(),
+            report: None,
+        };
+        // Index 0 is the report pipe, index 1 the cgroup's cgroup.procs.
+        let cgroup_fd = plan.cgroup_procs_fd;
+        let rendered = ops.to_lisp(|fd| (Some(fd) == cgroup_fd).then_some(1))?;
+        let mut fds = vec![report];
+        if let Some(fd) = cgroup_fd {
+            // SAFETY: the descriptor belongs to the lease's cgroup and is
+            // open; the duplicate is owned by the plan.
+            let dup = unsafe { std::os::fd::BorrowedFd::borrow_raw(fd) }.try_clone_to_owned()?;
+            fds.push(dup);
+        }
+        let env = home_env(&lease.writable);
+        Ok((
+            Box::new(lease),
+            ForkPlan {
+                ops: rendered,
+                fds,
+                env,
+                cwd,
+            },
+        ))
+    }
+}
+
+impl Sandbox {
+    /// Leases what a confined process needs (uid, cgroup, report pipe) and
+    /// plans its sandbox.
+    fn prepare(
+        &self,
+        profile: &Profile,
+        writable: &[PathBuf],
+        cwd: Option<&Path>,
+    ) -> std::io::Result<(Lease, ChildPlan, std::os::fd::OwnedFd)> {
         let inner = &self.inner;
         let a = &inner.active;
         let limits = inner.settings.limits(profile);
@@ -493,9 +616,8 @@ impl Isolation for Sandbox {
                     .collect::<std::io::Result<_>>()?,
                 mount_proc: a.pid_namespace,
             });
-            if let Some(cwd) = cmd.as_std().get_current_dir() {
-                let abs = std::path::absolute(cwd)?;
-                plan.cwd = Some(cstr(&abs)?);
+            if let Some(cwd) = cwd {
+                plan.cwd = Some(cstr(cwd)?);
             }
         }
         plan.ids = lease.uid.map(|u| (u, u));
@@ -512,20 +634,7 @@ impl Isolation for Sandbox {
         }
         plan.no_new_privs = a.no_new_privs;
         plan.seccomp = inner.seccomp.clone();
-
-        if let Some(home) = writable.first() {
-            cmd.env("HOME", home).env("TMPDIR", home);
-        }
-        let plan = Arc::new(Ops {
-            ops: plan.ops(),
-            report: Some(pipe.write),
-        });
-        // SAFETY: Ops::apply only makes system calls on data prepared
-        // here, which is what is allowed between fork and exec.
-        unsafe {
-            cmd.pre_exec(move || plan.apply());
-        }
-        Ok(Box::new(lease))
+        Ok((lease, plan, pipe.write))
     }
 }
 
@@ -539,9 +648,21 @@ struct Lease {
 }
 
 impl Confinement for Lease {
+    fn failed_step(&self) -> Option<String> {
+        let (step, errno) = self.report.as_ref().and_then(child::read_failure)?;
+        Some(match errno {
+            Some(e) => format!(
+                "{}: {}",
+                step.describe(),
+                std::io::Error::from_raw_os_error(e)
+            ),
+            None => step.describe().to_string(),
+        })
+    }
+
     fn spawn_error(&self, e: std::io::Error) -> std::io::Error {
-        match self.report.as_ref().and_then(child::read_failed_step) {
-            Some(step) => std::io::Error::new(
+        match self.report.as_ref().and_then(child::read_failure) {
+            Some((step, _)) => std::io::Error::new(
                 e.kind(),
                 format!("sandbox step failed: {}: {e}", step.describe()),
             ),

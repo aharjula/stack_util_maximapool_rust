@@ -115,14 +115,22 @@ impl ReportPipe {
     }
 }
 
-/// The step a failed child reported, if any. The child writes it before
-/// it hands its errno to the parent, so once `spawn` has failed, the code is
-/// already in the pipe.
-pub(crate) fn read_failed_step(read: &OwnedFd) -> Option<Step> {
-    let mut b = 0u8;
-    // SAFETY: a one-byte read into a local.
-    let n = unsafe { libc::read(read.as_raw_fd(), (&raw mut b).cast(), 1) };
-    if n == 1 { Step::from_code(b) } else { None }
+/// The step a failed child reported, if any, with the errno if it sent one.
+/// An exec child writes the step's code before it hands its errno to the
+/// parent, so once `spawn` has failed, the code is already in the pipe. A
+/// fork spawner's child has no other way to report the errno, so it sends
+/// it as a second byte.
+pub(crate) fn read_failure(read: &OwnedFd) -> Option<(Step, Option<i32>)> {
+    let mut b = [0u8; 2];
+    // SAFETY: a read of at most two bytes into a local.
+    let n = unsafe { libc::read(read.as_raw_fd(), b.as_mut_ptr().cast(), 2) };
+    let step = Step::from_code(b[0]).filter(|_| n >= 1)?;
+    Some((step, (n == 2 && b[1] != 0).then_some(i32::from(b[1]))))
+}
+
+#[cfg(test)]
+fn read_failed_step(read: &OwnedFd) -> Option<Step> {
+    read_failure(read).map(|(s, _)| s)
 }
 
 const AT_RECURSIVE: c_int = 0x8000;
@@ -340,7 +348,6 @@ impl Ops {
     /// `(step-code :operation arguments...)` per operation. Descriptors are
     /// replaced by their index in the message's descriptor array, as
     /// `fd_index` gives it.
-    #[allow(dead_code)] // until the fork spawner uses it
     pub(crate) fn to_lisp(&self, fd_index: impl Fn(c_int) -> Option<usize>) -> io::Result<String> {
         use std::fmt::Write;
         let str_ = |c: &CString| -> io::Result<String> {
