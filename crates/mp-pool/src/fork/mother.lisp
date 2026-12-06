@@ -7,11 +7,12 @@
 ;;; requests on the socket. Each request is one message: an s-expression
 ;;;
 ;;;   (:spawn :ops OPS :env (("NAME" . "VALUE") ...) :cwd "DIR"
-;;;           :stdin I :stdout J)
+;;;           :stdin I :stdout J [:stderr K] [:exec ("PROGRAM" "ARG" ...)])
 ;;;
 ;;; with descriptors attached (SCM_RIGHTS). Index 0 is the report pipe;
-;;; :stdin and :stdout name the child's standard input and output. The
-;;; mother forks and replies (:forked PID) or (:error "MESSAGE").
+;;; :stdin, :stdout and :stderr name the child's standard streams (without
+;;; :stderr, it shares standard output). The mother forks and replies
+;;; (:forked PID) or (:error "MESSAGE").
 ;;;
 ;;; The child closes the socket, takes the descriptors as its standard
 ;;; streams and runs OPS, the sandbox plan that the server computed: one
@@ -19,7 +20,9 @@
 ;;; fails, the child writes the step code and the errno to the report pipe
 ;;; and exits. Otherwise it closes every other descriptor, rebuilds its Lisp
 ;;; streams and returns from RUN into the Maxima REPL, exactly like a
-;;; freshly started image waiting for input. All policy (what to unshare,
+;;; freshly started image waiting for input. With :exec it executes that
+;;; program instead, which is how the sandbox conformance checks run
+;;; through the mother. All policy (what to unshare,
 ;;; mount, limit or filter) lives in the server; this file only executes it.
 
 (defpackage :maximapool-mother
@@ -249,7 +252,10 @@ had buffered must not reach the worker."
                 (sb-alien:int 0))
           (libc "dup2" sb-alien:int (sb-alien:int (aref fds (getf request :stdout)))
                 (sb-alien:int 1))
-          (libc "dup2" sb-alien:int (sb-alien:int 1) (sb-alien:int 2))
+          (libc "dup2" sb-alien:int
+                (sb-alien:int (let ((e (getf request :stderr)))
+                                (if e (aref fds e) 1)))
+                (sb-alien:int 2))
           (setf *step* 9)                 ; Step::Chdir
           (check (libc "chdir" sb-alien:int (sb-alien:c-string (getf request :cwd))))
           (dolist (op (getf request :ops))
@@ -264,9 +270,23 @@ had buffered must not reach the worker."
       (setf (sb-ext:bytes-consed-between-gcs) *worker-gc-bytes*))
     (loop for (name . value) in (getf request :env)
           do (sb-posix:setenv name value 1))
+    (let ((argv (getf request :exec)))
+      (when argv
+        (exec-program argv)))
     (setf *default-pathname-defaults*
           (pathname (concatenate 'string (string-right-trim "/" (getf request :cwd)) "/")))
     (use-standard-streams)))
+
+(defun exec-program (argv)
+  "Replaces the child with ARGV; exits if that fails."
+  (let ((strings (mapcar #'sb-alien:make-alien-string argv)))
+    (with-buffer (vector (* 8 (1+ (length argv))))
+      (loop for s in strings
+            for at from 0 by 8
+            do (setf (sb-sys:sap-ref-64 vector at) (sb-sys:sap-int (sb-alien:alien-sap s))))
+      (libc "execv" sb-alien:int (sb-alien:c-string (first argv))
+            (sb-sys:system-area-pointer vector))
+      (c-exit 127))))
 
 ;;; The mother
 

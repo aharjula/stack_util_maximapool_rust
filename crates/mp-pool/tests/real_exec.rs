@@ -176,7 +176,7 @@ async fn spawner_and_pool(fork: bool) {
     let left: Vec<_> = std::fs::read_dir(&tmp)
         .unwrap()
         .map(|e| e.unwrap().path())
-        .filter(|p| p.is_dir() && !p.ends_with("test-mother"))
+        .filter(|p| p.is_dir() && !p.ends_with("test-mother") && !p.ends_with("check-mother"))
         .collect();
     assert!(left.is_empty(), "{left:?}");
 
@@ -192,6 +192,44 @@ async fn spawner_and_pool(fork: bool) {
             assert!(r.output.contains("42"), "{}", r.output);
         }
         std::fs::remove_file(tmp.join("blocked-mother")).unwrap();
+
+        // The sandbox checks through a mother, with the layers that need
+        // no privileges: the child's seccomp, no_new_privs and rlimits are
+        // applied by mother.lisp.
+        let mut cfg = mp_config::GlobalConfig::default();
+        let iso = &mut cfg.isolation;
+        iso.separate_uids = false;
+        iso.mount_namespace = false;
+        iso.pid_namespace = false;
+        iso.ipc_namespace = false;
+        iso.uts_namespace = false;
+        iso.net_namespace = false;
+        iso.cgroups = false;
+        let sandbox =
+            mp_sandbox::Sandbox::new(mp_sandbox::SandboxSettings::from_config(&cfg)).unwrap();
+        let launcher = mp_pool::fork::ForkLauncher {
+            mother: mp_pool::fork::Mother::new("check", &manifest, &tmp.join("check-mother")),
+            isolation: Arc::new(sandbox.clone()),
+        };
+        let scratch = tmp.join("checks");
+        std::fs::create_dir_all(&scratch).unwrap();
+        let report = mp_sandbox::conformance::run_with(&sandbox, &launcher, &scratch).await;
+        for c in &report.checks {
+            eprintln!("fork check {:<24} {:?}", c.name, c.outcome);
+        }
+        assert!(report.failures().is_empty(), "{:?}", report.failures());
+        for name in [
+            "runs",
+            "seccomp",
+            "no_new_privs",
+            "rlimits",
+            "rlimit_fsize_enforced",
+        ] {
+            let c = report.checks.iter().find(|c| c.name == name).unwrap();
+            assert_eq!(c.outcome, mp_sandbox::conformance::Outcome::Pass, "{name}");
+        }
+        drop(launcher);
+        std::fs::remove_dir_all(&scratch).unwrap();
 
         // Forked workers are children of the mother, not of this process,
         // and are reaped by it: none may be left as zombies.

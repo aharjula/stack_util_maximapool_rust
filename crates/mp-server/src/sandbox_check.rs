@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! `maximapool sandbox-check`: shows which isolation layers are active and
-//! proves them with the conformance checks.
+//! proves them with the conformance checks; with `--fork ENDPOINT`, also
+//! through that endpoint's fork spawner mother (DESIGN §12).
 
 use mp_config::GlobalConfig;
 use mp_sandbox::conformance::{self, Outcome};
@@ -13,6 +14,15 @@ pub struct CheckSummary {
     pub warnings: Vec<String>,
     pub active_layers: Vec<(&'static str, bool)>,
     pub checks: Vec<conformance::CheckResult>,
+    /// The checks through the fork spawner, if asked for.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fork_checks: Option<ForkChecks>,
+}
+
+#[derive(Serialize)]
+pub struct ForkChecks {
+    pub endpoint: String,
+    pub checks: Vec<conformance::CheckResult>,
 }
 
 impl CheckSummary {
@@ -21,11 +31,12 @@ impl CheckSummary {
             || self
                 .checks
                 .iter()
+                .chain(self.fork_checks.iter().flat_map(|f| &f.checks))
                 .any(|c| matches!(c.outcome, Outcome::Fail(_)))
     }
 }
 
-pub async fn sandbox_check(cfg: &GlobalConfig) -> CheckSummary {
+pub async fn sandbox_check(cfg: &GlobalConfig, fork: Option<&str>) -> CheckSummary {
     let mut s = CheckSummary::default();
     let sandbox = match Sandbox::new(SandboxSettings::from_config(cfg)) {
         Ok(sb) => sb,
@@ -64,8 +75,44 @@ pub async fn sandbox_check(cfg: &GlobalConfig) -> CheckSummary {
         return s;
     }
     s.checks = conformance::run(&sandbox, &scratch).await.checks;
+    if let Some(endpoint) = fork {
+        match fork_checks(cfg, &sandbox, endpoint, &scratch).await {
+            Ok(checks) => {
+                s.fork_checks = Some(ForkChecks {
+                    endpoint: endpoint.to_string(),
+                    checks,
+                })
+            }
+            Err(e) => s.errors.push(e),
+        }
+    }
     let _ = std::fs::remove_dir_all(&scratch);
     s
+}
+
+/// The checks again, each script started by the endpoint's mother.
+async fn fork_checks(
+    cfg: &GlobalConfig,
+    sandbox: &Sandbox,
+    endpoint: &str,
+    scratch: &std::path::Path,
+) -> Result<Vec<conformance::CheckResult>, String> {
+    let manifest = mp_maxima::image::current_manifest(&cfg.state_dir, endpoint).ok_or_else(|| {
+        format!("endpoint {endpoint} has no built image; build it first: maximapool build {endpoint}")
+    })?;
+    if manifest.lisp != mp_config::Lisp::Sbcl {
+        return Err(format!(
+            "endpoint {endpoint} runs on {}; the fork spawner needs SBCL",
+            manifest.lisp
+        ));
+    }
+    let launcher = mp_pool::fork::ForkLauncher {
+        mother: mp_pool::fork::Mother::new(endpoint, &manifest, &scratch.join("mother")),
+        isolation: std::sync::Arc::new(sandbox.clone()),
+    };
+    let dir = scratch.join("fork");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    Ok(conformance::run_with(sandbox, &launcher, &dir).await.checks)
 }
 
 pub fn print_text(s: &CheckSummary) {
@@ -100,7 +147,15 @@ pub fn print_text(s: &CheckSummary) {
             println!("inactive layers: {}", off.join(", "));
         }
     }
-    for c in &s.checks {
+    print_checks(&s.checks);
+    if let Some(f) = &s.fork_checks {
+        println!("through the fork spawner of endpoint {}:", f.endpoint);
+        print_checks(&f.checks);
+    }
+}
+
+fn print_checks(checks: &[conformance::CheckResult]) {
+    for c in checks {
         match &c.outcome {
             Outcome::Pass => println!("  pass  {}", c.name),
             Outcome::Skipped(why) => println!("  skip  {} ({why})", c.name),

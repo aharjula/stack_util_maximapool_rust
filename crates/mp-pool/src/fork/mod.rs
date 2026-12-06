@@ -14,6 +14,9 @@
 //! as [`ForkError::Down`] and the caller falls back to the exec spawner; a
 //! new start is tried after a backoff.
 
+mod check;
+pub use check::ForkLauncher;
+
 use mp_maxima::image::Manifest;
 use mp_maxima::process::maxima_string;
 use mp_sandbox::ForkPlan;
@@ -49,10 +52,12 @@ pub enum ForkError {
     Refused(String),
 }
 
-/// A request's stdio for the child: its stdin read end and stdout write end.
+/// A request's stdio for the child: its stdin read end and stdout write end,
+/// and a separate stderr write end if it should not share stdout.
 pub struct ChildStdio {
     pub stdin: OwnedFd,
     pub stdout: OwnedFd,
+    pub stderr: Option<OwnedFd>,
 }
 
 pub struct Mother {
@@ -94,8 +99,15 @@ impl Mother {
         self.state.lock().await.running.as_ref().map(|r| r.pid)
     }
 
-    /// Forks a child that runs `plan` with `stdio`; returns its pid.
-    pub async fn fork(&self, plan: ForkPlan, stdio: ChildStdio) -> Result<u32, ForkError> {
+    /// Forks a child that runs `plan` with `stdio`; returns its pid. The
+    /// child becomes a worker waiting for input, or, with `exec`, runs that
+    /// program (the sandbox checks use this).
+    pub async fn fork(
+        &self,
+        plan: ForkPlan,
+        stdio: ChildStdio,
+        exec: Option<&[String]>,
+    ) -> Result<u32, ForkError> {
         let mut state = self.state.lock().await;
         if state.running.is_none() {
             if state.retry_at.is_some_and(|t| Instant::now() < t) {
@@ -125,10 +137,13 @@ impl Mother {
             }
         }
         let running = state.running.as_ref().expect("started above");
-        let text = request_text(&plan, plan.fds.len())?;
+        let text = request_text(&plan, plan.fds.len(), stdio.stderr.is_some(), exec)?;
         let mut fds: Vec<RawFd> = plan.fds.iter().map(AsRawFd::as_raw_fd).collect();
         fds.push(stdio.stdin.as_raw_fd());
         fds.push(stdio.stdout.as_raw_fd());
+        if let Some(e) = &stdio.stderr {
+            fds.push(e.as_raw_fd());
+        }
         let answer = tokio::time::timeout(REQUEST_TIMEOUT, async {
             send(&running.socket, text.as_bytes(), &fds).await?;
             recv(&running.socket).await
@@ -320,8 +335,22 @@ impl Mother {
     }
 }
 
+/// A pidfd for `pid`, opened right after the fork: from then on it refers
+/// to that process even if the pid is reused. `None` if it is gone already.
+pub(crate) fn pidfd_open(pid: u32) -> Option<OwnedFd> {
+    // SAFETY: pidfd_open returns a new descriptor or -1.
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::pid_t, 0) };
+    // SAFETY: a fresh descriptor that we own.
+    (fd >= 0).then(|| unsafe { OwnedFd::from_raw_fd(fd as RawFd) })
+}
+
 /// The request for one child, as the mother reads it.
-fn request_text(plan: &ForkPlan, first_stdio: usize) -> Result<String, ForkError> {
+fn request_text(
+    plan: &ForkPlan,
+    first_stdio: usize,
+    stderr: bool,
+    exec: Option<&[String]>,
+) -> Result<String, ForkError> {
     let lisp_str = |s: &str| format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""));
     let cwd = plan
         .cwd
@@ -333,13 +362,22 @@ fn request_text(plan: &ForkPlan, first_stdio: usize) -> Result<String, ForkError
         .map(|(k, v)| format!("({} . {})", lisp_str(k), lisp_str(v)))
         .collect::<Vec<_>>()
         .join(" ");
-    Ok(format!(
-        "(:spawn :ops {} :env ({env}) :cwd {} :stdin {} :stdout {})",
+    let mut text = format!(
+        "(:spawn :ops {} :env ({env}) :cwd {} :stdin {} :stdout {}",
         plan.ops,
         lisp_str(cwd),
         first_stdio,
         first_stdio + 1
-    ))
+    );
+    if stderr {
+        text.push_str(&format!(" :stderr {}", first_stdio + 2));
+    }
+    if let Some(argv) = exec {
+        let argv: Vec<String> = argv.iter().map(|a| lisp_str(a)).collect();
+        text.push_str(&format!(" :exec ({})", argv.join(" ")));
+    }
+    text.push(')');
+    Ok(text)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -482,10 +520,20 @@ mod tests {
             env: vec![("HOME".into(), "/w \"x\"".into())],
             cwd: "/w".into(),
         };
-        let text = request_text(&plan, plan.fds.len()).unwrap();
+        let text = request_text(&plan, plan.fds.len(), false, None).unwrap();
         assert_eq!(
             text,
             r#"(:spawn :ops ((10 :sethostname "maxima")) :env (("HOME" . "/w \"x\"")) :cwd "/w" :stdin 2 :stdout 3)"#
+        );
+        let argv = [
+            "/bin/sh".to_string(),
+            "-c".to_string(),
+            "echo \"hi\"".to_string(),
+        ];
+        let text = request_text(&plan, plan.fds.len(), true, Some(&argv)).unwrap();
+        assert!(
+            text.ends_with(r#":stdin 2 :stdout 3 :stderr 4 :exec ("/bin/sh" "-c" "echo \"hi\""))"#),
+            "{text}"
         );
     }
 }

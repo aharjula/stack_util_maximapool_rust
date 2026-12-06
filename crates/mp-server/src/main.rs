@@ -72,6 +72,10 @@ enum Command {
         /// Print the report as JSON.
         #[arg(long)]
         json: bool,
+        /// Also run the checks through this endpoint's fork spawner (its
+        /// image must be built, on SBCL).
+        #[arg(long, value_name = "ENDPOINT")]
+        fork: Option<String>,
     },
     /// Build the image of each endpoint whose sources or Maxima changed.
     Build {
@@ -155,11 +159,11 @@ fn main() -> ExitCode {
             unreachable!("handled above")
         }
         Command::Check { json } => check(&cli.config, json),
-        Command::SandboxCheck { json } => {
+        Command::SandboxCheck { json, fork } => {
             let Some(cfg) = load_config(&cli.config) else {
                 return ExitCode::FAILURE;
             };
-            let summary = runtime().block_on(sandbox_check::sandbox_check(&cfg));
+            let summary = runtime().block_on(sandbox_check::sandbox_check(&cfg, fork.as_deref()));
             if json {
                 println!(
                     "{}",

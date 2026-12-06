@@ -12,12 +12,12 @@
 //!   the run ends when the nonce appears or the process exits.
 //! * Afterwards the process tree is killed and the directory removed.
 
-use crate::fork::{ChildStdio, ForkError, Mother};
+use crate::fork::{ChildStdio, ForkError, Mother, pidfd_open};
 use crate::spawner::{ExecRequest, ExecResult, ExecStatus, SpawnError, Spawner, Worker};
 use mp_maxima::image::Manifest;
 use mp_maxima::process::maxima_string;
 use mp_sandbox::{Confinement, Isolation, Profile};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
@@ -151,7 +151,9 @@ impl ExecSpawner {
                 ChildStdio {
                     stdin: stdin_r,
                     stdout: stdout_w,
+                    stderr: None,
                 },
+                None,
             )
             .await
             .map_err(|e| match e {
@@ -431,13 +433,6 @@ fn pipe() -> std::io::Result<(OwnedFd, OwnedFd)> {
         }
         Ok((OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])))
     }
-}
-
-fn pidfd_open(pid: u32) -> Option<OwnedFd> {
-    // SAFETY: pidfd_open returns a new descriptor or -1.
-    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::pid_t, 0) };
-    // SAFETY: a fresh descriptor that we own.
-    (fd >= 0).then(|| unsafe { OwnedFd::from_raw_fd(fd as RawFd) })
 }
 
 fn pidfd_kill(fd: &OwnedFd) {
