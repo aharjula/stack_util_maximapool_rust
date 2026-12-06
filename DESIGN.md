@@ -532,6 +532,23 @@ stack_util_maximapool_rust/
   exactly which `--cap-add` / `--security-opt` each isolation layer needs, and
   what is lost without them.
 
+Implementation (M7), in `packaging/` (installation steps in its README):
+
+- `systemd/maximapool.service`:
+  - `Type=notify`: `READY=1` comes once the port and the admin socket are open, and `STATUS=` shows the endpoint states.
+  - `ExecReload=maximapool reload`, so `systemctl reload` fails if an endpoint fails.
+  - `Delegate=yes`, `TasksMax=infinity`, and a bounding set of the 7 capabilities.
+  - `StateDirectory` and `RuntimeDirectory` with mode 0711.
+  - Hardening that leaves the server's own sandboxing working: `ProtectSystem=strict`, `PrivateDevices`, `PrivateTmp` and others. The options it must not set (`RestrictNamespaces`, `SystemCallFilter`, `ProtectControlGroups`, `ProtectKernelTunables`, `LockPersonality`, `MemoryDenyWriteExecute`) are listed in the unit with the reasons.
+  - `systemd/maximapool.sysusers` creates the `maximapool-admin` group.
+- `docker/Dockerfile`, multi-stage on Debian 13:
+  - The server is built with Debian's `rustc`, which keeps the 1.85 minimum honest.
+  - Maxima is built from source for each version in `MAXIMA_VERSIONS` and each Lisp in `MAXIMA_LISPS` (default 5.49.0 on SBCL, GCL and CLISP). Debian 13 packages only a GCL Maxima, 5.47.0.
+  - The runtime stage has the Lisps and `gnuplot-nox`. The server is the entrypoint and PID 1 (no `--init`).
+  - The image appends a `[[maxima]]` entry for each version to its configuration.
+  - Full isolation needs `--cap-add SYS_ADMIN --security-opt apparmor=unconfined`. Docker's default privileges need the namespace and cgroup layers turned off. The README has the table.
+- `docker/smoke-test.sh` builds the image and checks both modes: `sandbox-check`, a request, a timeout with no zombies left, `status`, `reload` and a graceful stop.
+
 ## 15. Milestones (Q41)
 
 1. Workspace skeleton, config loading, endpoint discovery.

@@ -1,0 +1,72 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# MaximaPool as a systemd service. Install to /etc/systemd/system/; see
+# packaging/README.md. The server runs as root but keeps only the
+# capabilities its isolation layers need, and confines every Maxima process
+# itself (worker uids, namespaces, seccomp, a cgroup per worker).
+
+[Unit]
+Description=MaximaPool: pooled, sandboxed Maxima processes for STACK
+After=network.target
+
+[Service]
+# READY=1 comes once the port and the admin socket are open; requests queue
+# while the images are built. STATUS= shows the endpoint states.
+Type=notify
+ExecStart=/usr/local/bin/maximapool --config /etc/maximapool/maximapool.toml serve
+# Re-reads the configuration and rebuilds changed endpoints; fails (and so
+# does 'systemctl reload') if any endpoint does not end up ready.
+ExecReload=/usr/local/bin/maximapool --config /etc/maximapool/maximapool.toml reload
+# Bounds reloads as well as the start; a reload builds images.
+TimeoutStartSec=30min
+# In-flight requests get 60 s after SIGTERM.
+TimeoutStopSec=90s
+Restart=on-failure
+RestartSec=5s
+
+# The server creates a cgroup per worker below its own cgroup.
+Delegate=yes
+# Each worker has its own pids.max; this would only cap the whole pool.
+TasksMax=infinity
+LimitNOFILE=65536
+
+User=root
+# What the isolation layers need: worker uids (SETUID, SETGID, CHOWN, KILL,
+# DAC_OVERRIDE, FOWNER) and namespaces (SYS_ADMIN). The server drops the
+# ones its active layers do not use. Add CAP_NET_BIND_SERVICE to listen on a
+# port below 1024.
+CapabilityBoundingSet=CAP_SETUID CAP_SETGID CAP_CHOWN CAP_KILL CAP_DAC_OVERRIDE CAP_FOWNER CAP_SYS_ADMIN
+AmbientCapabilities=
+NoNewPrivileges=yes
+
+# /var/lib/maximapool (images, state) and /run/maximapool (worker
+# directories, admin socket). Mode 0711: worker uids must traverse them.
+StateDirectory=maximapool
+StateDirectoryMode=0711
+RuntimeDirectory=maximapool
+RuntimeDirectoryMode=0711
+ConfigurationDirectory=maximapool
+UMask=0022
+
+# Hardening that leaves the server's own sandboxing intact. Everything is
+# read-only except the state and runtime directories: if state_dir or
+# tmp_dir are moved elsewhere, add them to ReadWritePaths=.
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+# Deliberately not set, because the server or Maxima needs what they forbid:
+#   RestrictNamespaces=, SystemCallFilter=  (the server creates namespaces
+#                                            and mounts for each worker)
+#   ProtectControlGroups=, ProtectKernelTunables=  (cgroups must stay writable)
+#   LockPersonality=        (GCL re-executes itself with a new personality)
+#   MemoryDenyWriteExecute= (SBCL, GCL and CLISP generate code)
+
+[Install]
+WantedBy=multi-user.target

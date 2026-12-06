@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Configuration of the MaximaPool container. Mount your own over
+# /etc/maximapool/maximapool.toml to change it; the image appends a
+# [[maxima]] entry for each Maxima version it contains.
+#
+# All isolation layers are on: run the container with
+#   --cap-add SYS_ADMIN --security-opt apparmor=unconfined
+# or turn layers off (see packaging/README.md).
+
+# Inside the container; publish the port with -p to choose who can reach it.
+listen = "0.0.0.0:8080"
+endpoints_dir = "/etc/maximapool/endpoints"
+state_dir = "/var/lib/maximapool"
+tmp_dir = "/run/maximapool/tmp"
+admin_socket = "/run/maximapool/admin.sock"
+
+[logging]
+format = "text"
+level = "info"

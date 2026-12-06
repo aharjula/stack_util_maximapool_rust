@@ -1,0 +1,5 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Install as /etc/sysusers.d/maximapool.conf and run systemd-sysusers.
+# Members may run 'maximapool status' and 'maximapool reload' when
+# admin_group = "maximapool-admin" is set in maximapool.toml.
+g maximapool-admin -
