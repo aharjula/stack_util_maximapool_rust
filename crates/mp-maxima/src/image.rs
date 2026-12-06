@@ -119,6 +119,14 @@ fn io_err(what: &str, path: &Path) -> impl FnOnce(std::io::Error) -> BuildError 
     move |e| BuildError::new(format!("{msg}: {e}"))
 }
 
+/// The part of `lisp-implementation-version` that identifies the Lisp.
+/// CLISP appends build details that vary with the host name and between
+/// runs, e.g. "2.49.95+ (2024-11-03) (built 3970883155) (memory 4005542616)";
+/// only the text before the first " (" is kept.
+pub fn stable_lisp_version(v: &str) -> &str {
+    v.split(" (").next().unwrap_or(v).trim()
+}
+
 /// The endpoint's state directory.
 pub fn endpoint_state_dir(state_dir: &Path, endpoint: &str) -> PathBuf {
     state_dir.join(endpoint)
@@ -193,7 +201,7 @@ async fn ensure_image_inner(req: &BuildRequest<'_>, warnings: &mut Vec<String>) 
         .component("binary-identity", identity.as_bytes())
         .component("maxima-version", install.version.as_str().as_bytes())
         .component("lisp", install.lisp.maxima_name().as_bytes())
-        .component("lisp-version", install.lisp_version.as_bytes())
+        .component("lisp-version", stable_lisp_version(&install.lisp_version).as_bytes())
         .component("core", rewritten.core.as_bytes())
         .component("libraries", libraries.join(",").as_bytes());
     let fingerprint = fp.finish().to_hex();
@@ -490,6 +498,14 @@ impl BuildLock {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lisp_versions() {
+        assert_eq!(stable_lisp_version("2.49.95+ (2024-11-03) (built 3970883155) (memory 4005542616)"), "2.49.95+");
+        assert_eq!(stable_lisp_version("2.49.95+ (2024-11-03) (built on aisandbox0 [127.0.1.1])"), "2.49.95+");
+        assert_eq!(stable_lisp_version("2.6.0.debian"), "2.6.0.debian");
+        assert_eq!(stable_lisp_version("GCL 2.6.14 git tag Version_2_6_15pre18"), "GCL 2.6.14 git tag Version_2_6_15pre18");
+    }
 
     #[test]
     fn lock_is_exclusive() {
