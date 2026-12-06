@@ -244,11 +244,14 @@ impl Sandbox {
             if missing.is_empty() {
                 active.separate_uids = true;
                 let r = iso.uid_range;
+                let range = format!("worker uid range {}-{}", r.first, r.first + r.count - 1);
                 for (name, uid) in uids::passwd_overlap(r.first, r.count) {
+                    warnings.push(format!("{range} includes uid {uid} of user '{name}'"));
+                }
+                let subuid = std::fs::read_to_string("/etc/subuid").unwrap_or_default();
+                for c in uids::range_conflicts(r.first, r.count, &subuid) {
                     warnings.push(format!(
-                        "worker uid range {}-{} includes uid {uid} of user '{name}'",
-                        r.first,
-                        r.first + r.count - 1
+                        "{range} overlaps {c}; worker cleanup kills every process of a worker uid, so choose isolation.uid_range outside it"
                     ));
                 }
             } else {
@@ -318,9 +321,21 @@ impl Sandbox {
             return Err(SandboxError { problems });
         }
         let r = iso.uid_range;
+        let uids = active.separate_uids.then(|| {
+            let busy = uids::busy_uids(r.first, r.count);
+            if !busy.is_empty() {
+                let list: Vec<String> = busy.iter().take(10).map(u32::to_string).collect();
+                warnings.push(format!(
+                    "processes already run as worker uid(s) {}{}; those uids are held back until they are gone",
+                    list.join(", "),
+                    if busy.len() > 10 { ", ..." } else { "" }
+                ));
+            }
+            UidPool::new(r.first, r.count, &busy)
+        });
         Ok(Sandbox {
             inner: Arc::new(Inner {
-                uids: active.separate_uids.then(|| UidPool::new(r.first, r.count)),
+                uids,
                 seccomp: active.seccomp.then(seccomp::filter),
                 server_ids: unsafe { (libc::geteuid(), libc::getegid()) },
                 settings,

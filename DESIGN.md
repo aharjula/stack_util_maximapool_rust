@@ -319,7 +319,7 @@ Layers, applied between fork and exec in this order:
    that stay read-write. With a pid namespace there is a fresh `/proc`. The
    working directory is re-entered so it refers to the new mounts.
 4. **Uid/gid**: a worker uid (gid = uid, no supplementary groups) from the
-   range. Uids are handed out in rotation (default 61000-61999, a FIFO free
+   range. Uids are handed out in rotation (default 1900000000-1900000999, a FIFO free
    queue rather than lowest-free-first), so the same uid does not reappear in
    logs too soon. The writable directories are chowned to the worker for the
    lease and back afterwards. Cleanup kills everything owned by the uid, via a
@@ -328,6 +328,14 @@ Layers, applied between fork and exec in this order:
    Zombies are not counted, since they run nothing. Quarantined uids are
    checked again at most every 30 s and return to the free queue once their
    processes are gone.
+   The uids must belong to nothing else, since cleanup kills every process of
+   a worker uid. The default lies in a range that systemd's table
+   (UIDS-GIDS.md) lists as unused: above the subordinate uids that
+   `useradd` hands out for rootless containers (`SUB_UID_MAX` 600100000) and
+   the nspawn range, below 2³¹. At startup the server warns if the range
+   overlaps `/etc/passwd`, `/etc/subuid` or a systemd range (DynamicUser
+   61184-65519, homed, nspawn, foreign images). Uids that already have
+   processes start in quarantine.
 5. **rlimits**: `NOFILE`, `FSIZE`, `CPU`, `CORE`=0, and `NPROC` (only with
    separate uids, where it counts just that worker). No `RLIMIT_AS`, because
    SBCL reserves a large dynamic space.
