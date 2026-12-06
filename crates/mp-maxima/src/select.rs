@@ -20,9 +20,7 @@ pub fn select_installation<'a>(
         Some(v) => Some(v.parse().map_err(|e| format!("endpoint.toml: {e}"))?),
         None => None,
     };
-    if let Some(pv) = &pinned_version
-        && !supported.contains(pv)
-    {
+    if let Some(pv) = pinned_version.as_ref().filter(|pv| !supported.contains(pv)) {
         return Err(format!(
             "endpoint.toml pins Maxima {pv}, which this STACK version does not support ({})",
             range(supported)

@@ -497,9 +497,7 @@ impl Isolation for Sandbox {
                 (libc::RLIMIT_CPU as i32, limits.cpu_seconds),
                 (libc::RLIMIT_CORE as i32, 0),
             ];
-            if a.separate_uids
-                && let Some(p) = limits.pids_max
-            {
+            if let Some(p) = limits.pids_max.filter(|_| a.separate_uids) {
                 plan.rlimits.push((libc::RLIMIT_NPROC as i32, u64::from(p)));
             }
         }

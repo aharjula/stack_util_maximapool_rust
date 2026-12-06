@@ -284,8 +284,10 @@ pub async fn probe_all(
         changed = true;
         out.push(p);
     }
-    if changed && let Err(e) = cache.save(cache_path) {
-        tracing::warn!("cannot save probe cache {}: {e}", cache_path.display());
+    if changed {
+        if let Err(e) = cache.save(cache_path) {
+            tracing::warn!("cannot save probe cache {}: {e}", cache_path.display());
+        }
     }
     out
 }

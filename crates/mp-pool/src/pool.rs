@@ -970,9 +970,8 @@ fn calibrate<S: Spawner>(
                 m * 1000.0,
                 results.len()
             );
-            if let Some((prev_n, prev_m)) = *previous
-                && m >= prev_m * SLOWDOWN
-                && m - prev_m >= JITTER_SECS
+            if let Some((prev_n, _)) =
+                previous.filter(|&(_, prev_m)| m >= prev_m * SLOWDOWN && m - prev_m >= JITTER_SECS)
             {
                 finish_calibration(st, set, prev_n, "slowdown measured");
                 return;
@@ -1080,17 +1079,18 @@ fn launch<S: Spawner>(
         {
             let mut st = shared.state.lock().expect("pool lock");
             st.starting_total = st.starting_total.saturating_sub(1);
-            if calibrating
-                && let Calib::Running {
+            if calibrating {
+                if let Calib::Running {
                     outstanding,
                     results,
                     generation: g,
                     ..
                 } = &mut st.calib
-            {
-                *outstanding = outstanding.saturating_sub(1);
-                if result.is_ok() && *g == generation {
-                    results.push(secs);
+                {
+                    *outstanding = outstanding.saturating_sub(1);
+                    if result.is_ok() && *g == generation {
+                        results.push(secs);
+                    }
                 }
             }
             match st.eps.get_mut(&name) {

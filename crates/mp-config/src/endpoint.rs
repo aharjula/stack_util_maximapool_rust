@@ -59,9 +59,7 @@ impl EndpointConfig {
     }
 
     fn validate(&self) -> Result<(), String> {
-        if let Some(v) = &self.maxima_version
-            && !is_version_like(v)
-        {
+        if let Some(v) = self.maxima_version.as_ref().filter(|v| !is_version_like(v)) {
             return Err(format!("maxima_version '{v}' is not of the form 5.47.0"));
         }
         for lib in self.maxima_libraries.iter().flatten() {

@@ -250,11 +250,12 @@ async fn ensure_image_inner(
         fingerprint,
     } = plan(req, warnings)?;
 
-    if !req.force
-        && let Some(m) = current_manifest(req.state_dir, &src.name)
-        && m.fingerprint == fingerprint
-    {
-        return Ok(BuildOutcome::UpToDate(m));
+    if !req.force {
+        if let Some(m) =
+            current_manifest(req.state_dir, &src.name).filter(|m| m.fingerprint == fingerprint)
+        {
+            return Ok(BuildOutcome::UpToDate(m));
+        }
     }
 
     // Build.

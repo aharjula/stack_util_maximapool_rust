@@ -341,8 +341,10 @@ impl GlobalConfig {
                 ));
             }
         }
-        if let Some(tls) = &self.tls
-            && (tls.cert.as_os_str().is_empty() || tls.key.as_os_str().is_empty())
+        if self
+            .tls
+            .as_ref()
+            .is_some_and(|tls| tls.cert.as_os_str().is_empty() || tls.key.as_os_str().is_empty())
         {
             return Err(invalid("tls.cert and tls.key must both be set".into()));
         }

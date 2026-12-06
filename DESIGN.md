@@ -492,6 +492,10 @@ stack_util_maximapool_rust/
   packaging/              systemd unit (Delegate=yes, capabilities), Dockerfile
 ```
 
+- The minimum Rust is 1.85 (`rust-version`), the `rustc` of Debian 13. Clippy
+  flags newer library items but not newer syntax (let-chains need 1.88), so
+  check with `cargo +1.85 test --workspace`. The Docker image builds with
+  Debian's own `rustc`.
 - Controller unit tests use a fake `Spawner` under simulated time (deterministic).
 - Integration tests in CI (Docker) run against real Maxima on SBCL, GCL and CLISP.
 - Sandbox conformance (`mp_sandbox::conformance`) checks each active layer from

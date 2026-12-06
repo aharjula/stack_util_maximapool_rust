@@ -177,12 +177,11 @@ async fn evaluate<S: Spawner>(
             "request"
         ),
     }
-    if let (Some(d), Some(r)) = (app.dumper(), &result)
-        && matches!(
-            outcome,
-            Outcome::Timeout | Outcome::MemoryLimit | Outcome::Error
-        )
-    {
+    let dump = matches!(
+        outcome,
+        Outcome::Timeout | Outcome::MemoryLimit | Outcome::Error
+    );
+    if let (Some(d), Some(r), true) = (app.dumper(), &result, dump) {
         d.dump(&Dump {
             endpoint: &name,
             outcome: outcome.label(),
@@ -507,9 +506,7 @@ fn page(
          th{{background:#f4f4f4}}</style></head><body><h1>{t}</h1>",
         t = esc(title)
     );
-    if let Some(links) = links
-        && !links.is_empty()
-    {
+    if let Some(links) = links.filter(|l| !l.is_empty()) {
         html.push_str("<p>Endpoints: ");
         let l: Vec<String> = links
             .iter()
