@@ -51,7 +51,7 @@ An endpoint is a directory below `endpoints_dir`, served as `/<name>/`.
 /etc/maximapool/endpoints/stack-4.9/
     maximalocal.mac      from STACK's healthcheck page
     stack/               the qtype_stack directory (a copy or a symlink) of that STACK version
-    endpoint.toml        optional: Maxima version or Lisp, libraries, auth, floor
+    endpoint.toml        optional: Maxima version or Lisp, libraries, auth, floor, spawner
 ```
 
 Before starting the service, check the setup:

@@ -1,6 +1,6 @@
 # MaximaPool (Rust) — Design
 
-Status: milestones 1–7 implemented and verified (§15); next: milestone 8, the SBCL fork spawner. Licence: GPL-3.0-or-later (all crates, SPDX headers).
+Status: milestones 1–7 implemented and verified (§15); milestone 8, the SBCL fork spawner (§12), implemented and verified without privileges, root verification pending. Licence: GPL-3.0-or-later (all crates, SPDX headers).
 
 A process pool of pre-started, sandboxed Maxima processes serving STACK's server
 connector protocol. Successor to `stack_util_maximapool` (Java) with automated
@@ -25,7 +25,7 @@ Decision references (Qn) point to the design interview that produced this docume
     maximalocal.mac                  copied from STACK healthcheck page (alias: stackmaxima.mac, warns)
     stack/stack/maxima/...           STACK source of the supported version
     stack/settings.php               source of supported Maxima versions
-    endpoint.toml                    optional: version/lisp pin, libraries, gnuplot, auth, overrides
+    endpoint.toml                    optional: version/lisp pin, libraries, gnuplot, auth, spawner, overrides
 /var/lib/maximapool/<name>/          state: images, manifests, rewritten .mac, calibration, debug dumps
 /run/maximapool/  (tmpfs)            worker temp dirs, admin socket
 ```
@@ -504,7 +504,13 @@ How it works:
 - **Reaping.** The mother reaps its children (waitpid, polled). The server kills through the confinement (cgroup kill or uid sweep) and the pid, as for exec workers. A worker's exit shows as EOF on its stdout.
 - **Memory.** The mother's memory is accounted once per endpoint. Pages a child shares with the mother stay charged to the mother's cgroup, so a worker's cgroup only sees what it writes itself. Parallel-startup calibration still runs but is mostly moot.
 - **Lifetime.** A mother belongs to one image generation. A reload that changes the image stops the old mother along with the old image.
-- **Conformance.** The same `mp_sandbox::conformance` checks run through the mother. In test mode the child ends its plan with `execve` of the check script instead of returning to the REPL.
+- **Conformance.** The same `mp_sandbox::conformance` checks run through the mother. In test mode the child ends its plan with `execve` of the check script instead of returning to the REPL. `maximapool sandbox-check --fork ENDPOINT` runs them for an endpoint's image.
+
+Found while building it:
+- **The mother must neither compile nor interpret.** Loading `mother.lisp` with the compiler touched about 60 MB of the image in the mother, and every page the mother touches is shared with, and charged to, its workers. Interpreted, it stayed small but allocated on every step, in the mother and in each child. So a throwaway run of the image compiles it to a fasl once per image (in `<tmp_dir>/<endpoint>-mother/`), and the mother loads that.
+- **A small GC nursery in the mother.** SBCL collects every ~50 MB by default, so even small per-request allocations would spread over fresh pages. The mother collects every 2 MB; a child restores the image's value before it becomes a worker.
+- **Measured** (real Maxima 5.49 on SBCL 2.6, no isolation, a pool of 3): 4.7 ms per startup instead of 28 ms; 0.7 MB private memory per worker instead of 13 MB; the mother about 54 MB resident.
+- **Open:** the mother's own memory is not yet counted in the pool's budget; the workers' PSS includes their share of it.
 
 ## 13. Workspace layout and testing (Q38)
 
