@@ -114,9 +114,17 @@ impl ChildPlan {
                 drop_ids(uid, gid)?;
             }
             for (resource, value) in &self.rlimits {
+                // Only lowering is allowed here (the ids are dropped already),
+                // so a limit above the inherited hard limit becomes that.
+                let mut cur = libc::rlimit {
+                    rlim_cur: 0,
+                    rlim_max: libc::RLIM_INFINITY,
+                };
+                check(libc::getrlimit(*resource as _, &mut cur))?;
+                let value = (*value).min(cur.rlim_max);
                 let lim = libc::rlimit {
-                    rlim_cur: *value,
-                    rlim_max: *value,
+                    rlim_cur: value,
+                    rlim_max: value,
                 };
                 check(libc::setrlimit(*resource as _, &lim))?;
             }

@@ -11,7 +11,7 @@
 //! The exception is cgroups: without a delegated cgroup the sandbox works
 //! without hard memory limits, with a warning.
 
-mod caps;
+pub mod caps;
 pub mod cgroup;
 mod child;
 pub mod conformance;
@@ -341,6 +341,38 @@ impl Sandbox {
 
     pub fn settings(&self) -> &SandboxSettings {
         &self.inner.settings
+    }
+
+    /// The capabilities the active layers need at run time.
+    pub fn needed_capabilities(&self) -> Vec<u32> {
+        let a = &self.inner.active;
+        let mut caps = Vec::new();
+        if a.separate_uids {
+            caps.extend([
+                caps::CAP_SETUID,
+                caps::CAP_SETGID,
+                caps::CAP_CHOWN,
+                caps::CAP_KILL,
+                caps::CAP_DAC_OVERRIDE,
+                caps::CAP_FOWNER,
+            ]);
+        }
+        if a.mount_namespace
+            || a.pid_namespace
+            || a.ipc_namespace
+            || a.uts_namespace
+            || a.net_namespace
+        {
+            caps.push(caps::CAP_SYS_ADMIN);
+        }
+        caps
+    }
+
+    /// Drops every capability the active layers do not need (see
+    /// [`caps::retain_only`]); must run before other threads exist. Returns
+    /// the capabilities kept.
+    pub fn drop_capabilities(&self) -> std::io::Result<Vec<&'static str>> {
+        caps::retain_only(&self.needed_capabilities())
     }
 
     /// (free, in use, quarantined) worker uids, if uids are separated.
