@@ -1,0 +1,9 @@
+[package]
+name = "mp-sandbox"
+description = "MaximaPool: Worker isolation layers (milestone 3)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]

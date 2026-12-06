@@ -1,0 +1,168 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! The `maximapool` command.
+//!
+//! Milestone 1 provides `check`: load the configuration, resolve the Maxima
+//! binaries, discover endpoints and fingerprint their sources, without
+//! starting anything. Exit code 0 means no errors were found.
+
+use clap::{Parser, Subcommand};
+use mp_config::{
+    discover_endpoints, fingerprint_endpoint_sources, resolve_maxima_binaries, GlobalConfig,
+    MaximaBinaries, DEFAULT_CONFIG_PATH,
+};
+use serde::Serialize;
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+#[derive(Parser)]
+#[command(name = "maximapool", version, about = "A process pool of sandboxed Maxima processes for STACK")]
+struct Cli {
+    /// Global configuration file.
+    #[arg(short, long, global = true, default_value = DEFAULT_CONFIG_PATH)]
+    config: PathBuf,
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Validate the configuration and the endpoint directories.
+    Check {
+        /// Print the report as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Serialize, Default)]
+struct Report {
+    config: String,
+    errors: Vec<String>,
+    warnings: Vec<String>,
+    maxima_binaries: Vec<String>,
+    maxima_binaries_source: Option<&'static str>,
+    endpoints: Vec<EndpointReport>,
+    skipped: Vec<String>,
+}
+
+#[derive(Serialize)]
+struct EndpointReport {
+    name: String,
+    dir: String,
+    ok: bool,
+    problems: Vec<String>,
+    warnings: Vec<String>,
+    source_fingerprint: Option<String>,
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn")),
+        )
+        .init();
+    match cli.command {
+        Command::Check { json } => check(&cli.config, json),
+    }
+}
+
+fn check(config_path: &std::path::Path, json: bool) -> ExitCode {
+    let mut report = Report {
+        config: config_path.display().to_string(),
+        ..Report::default()
+    };
+    match GlobalConfig::load(config_path) {
+        Ok(cfg) => fill_report(&cfg, &mut report),
+        Err(e) => report.errors.push(e.to_string()),
+    }
+
+    let failed = !report.errors.is_empty() || report.endpoints.iter().any(|e| !e.ok);
+    if json {
+        println!("{}", serde_json::to_string_pretty(&report).expect("report serialises"));
+    } else {
+        print_text(&report);
+    }
+    if failed { ExitCode::FAILURE } else { ExitCode::SUCCESS }
+}
+
+fn fill_report(cfg: &GlobalConfig, report: &mut Report) {
+    let bins = resolve_maxima_binaries(cfg);
+    report.warnings.extend(bins.warnings);
+    report.errors.extend(bins.errors);
+    if let Some(b) = &bins.binaries {
+        report.maxima_binaries_source = Some(match b {
+            MaximaBinaries::Configured(_) => "configured",
+            MaximaBinaries::DefaultFromPath(_) => "default from PATH",
+        });
+        report.maxima_binaries = b.paths().iter().map(|p| p.display().to_string()).collect();
+    }
+
+    let discovery = match discover_endpoints(&cfg.endpoints_dir) {
+        Ok(d) => d,
+        Err(e) => {
+            report.errors.push(format!("endpoints directory: {e}"));
+            return;
+        }
+    };
+    if discovery.endpoints.is_empty() {
+        report.warnings.push(format!(
+            "no endpoints found in {}",
+            cfg.endpoints_dir.display()
+        ));
+    }
+    report.skipped = discovery.skipped;
+    for ep in discovery.endpoints {
+        let mut problems = Vec::new();
+        let mut fingerprint = None;
+        match &ep.outcome {
+            Ok(src) => match fingerprint_endpoint_sources(src) {
+                Ok(b) => fingerprint = Some(b.finish().to_hex()),
+                Err(e) => problems.push(format!("cannot read sources: {e}")),
+            },
+            Err(p) => problems.extend(p.iter().cloned()),
+        }
+        report.endpoints.push(EndpointReport {
+            name: ep.name,
+            dir: ep.dir.display().to_string(),
+            ok: problems.is_empty(),
+            problems,
+            warnings: ep.warnings,
+            source_fingerprint: fingerprint,
+        });
+    }
+}
+
+fn print_text(r: &Report) {
+    println!("Configuration: {}", r.config);
+    if let Some(src) = r.maxima_binaries_source {
+        println!("Maxima binaries ({src}):");
+        for b in &r.maxima_binaries {
+            println!("  {b}");
+        }
+    }
+    for w in &r.warnings {
+        println!("warning: {w}");
+    }
+    for e in &r.errors {
+        println!("error: {e}");
+    }
+    for s in &r.skipped {
+        println!("skipped: {s}");
+    }
+    for ep in &r.endpoints {
+        let state = if ep.ok { "ok" } else { "FAILED" };
+        println!("endpoint /{}/ [{state}]  {}", ep.name, ep.dir);
+        if let Some(fp) = &ep.source_fingerprint {
+            println!("  sources: {}", &fp[..16]);
+        }
+        for w in &ep.warnings {
+            println!("  warning: {w}");
+        }
+        for p in &ep.problems {
+            println!("  error: {p}");
+        }
+    }
+}

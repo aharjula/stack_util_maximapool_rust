@@ -1,0 +1,18 @@
+[package]
+name = "mp-config"
+description = "MaximaPool: global and per-endpoint configuration, endpoint discovery and source fingerprinting."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+serde.workspace = true
+toml.workspace = true
+humantime-serde.workspace = true
+sha2.workspace = true
+hex.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

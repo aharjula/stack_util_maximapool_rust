@@ -1,0 +1,54 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Example global configuration. Every key is optional; the values shown are
+# the defaults. Relative paths are resolved against this file's directory.
+
+listen = "127.0.0.1:8080"
+endpoints_dir = "/etc/maximapool/endpoints"   # one subdirectory per endpoint -> /<name>/
+state_dir = "/var/lib/maximapool"
+tmp_dir = "/run/maximapool/tmp"
+admin_socket = "/run/maximapool/admin.sock"
+# admin_group = "maximapool-admin"
+
+# [tls]
+# cert = "/etc/maximapool/tls/cert.pem"
+# key = "/etc/maximapool/tls/key.pem"
+
+# Maxima binaries to probe. If none are listed, 'maxima' from PATH is tried.
+# [[maxima]]
+# path = "/opt/maxima-5.47.0-sbcl/bin/maxima"
+
+[limits]
+default_request_timeout = "3s"
+max_request_timeout = "30s"
+queue_wait_limit = "60s"
+build_timeout = "5m"
+max_concurrent_builds = 2
+worker_memory_max = "1GiB"
+worker_pids_max = 64
+ready_max_age = "1h"
+
+[pool]
+pooled_memory_share = 0.5
+default_floor = 10
+
+[isolation]
+uid_range = { first = 61000, count = 256 }
+separate_uids = true
+mount_namespace = true
+pid_namespace = true
+ipc_namespace = true
+uts_namespace = true
+net_namespace = true
+seccomp = true
+no_new_privs = true
+rlimits = true
+cgroups = true
+
+[logging]
+format = "text"   # or "json"
+level = "info"
+
+[debug]
+dump_failed_requests = false
+dump_max_count = 100
+dump_max_age = "7days"

@@ -1,0 +1,9 @@
+[package]
+name = "mp-maxima"
+description = "MaximaPool: Maxima binary probing, maximalocal.mac rewriting and image building (milestone 2)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]

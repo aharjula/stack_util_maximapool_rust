@@ -1,0 +1,9 @@
+[package]
+name = "mp-pool"
+description = "MaximaPool: Spawners and the self-tuning pool controller (milestone 4)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
