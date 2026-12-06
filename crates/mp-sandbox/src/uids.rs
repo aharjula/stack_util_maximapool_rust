@@ -7,6 +7,10 @@
 
 use std::collections::VecDeque;
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+/// How often quarantined uids are checked again.
+const RECHECK_EVERY: Duration = Duration::from_secs(30);
 
 #[derive(Debug)]
 pub struct UidPool {
@@ -18,6 +22,7 @@ struct Inner {
     free: VecDeque<u32>,
     in_use: usize,
     quarantined: Vec<u32>,
+    last_recheck: Option<Instant>,
 }
 
 impl UidPool {
@@ -27,12 +32,25 @@ impl UidPool {
                 free: (first..first + count).collect(),
                 in_use: 0,
                 quarantined: Vec::new(),
+                last_recheck: None,
             }),
         }
     }
 
     pub fn acquire(&self) -> Option<u32> {
         let mut i = self.inner.lock().expect("uid pool lock");
+        // A quarantined uid whose processes are gone by now can be reused.
+        if !i.quarantined.is_empty() && i.last_recheck.is_none_or(|t| t.elapsed() >= RECHECK_EVERY)
+        {
+            i.last_recheck = Some(Instant::now());
+            let (gone, still): (Vec<u32>, Vec<u32>) =
+                i.quarantined.iter().partition(|u| !uid_has_processes(**u));
+            if !gone.is_empty() {
+                tracing::info!("worker uids {gone:?} are free again after quarantine");
+            }
+            i.quarantined = still;
+            i.free.extend(gone);
+        }
         let uid = i.free.pop_front()?;
         i.in_use += 1;
         Some(uid)
@@ -84,9 +102,16 @@ pub fn uid_has_processes(uid: u32) -> bool {
         })
         .any(|e| {
             std::fs::read_to_string(e.path().join("status")).is_ok_and(|s| {
-                s.lines()
-                    .find_map(|l| l.strip_prefix("Uid:"))
-                    .is_some_and(|ids| ids.split_whitespace().any(|id| id == uid.to_string()))
+                // A zombie runs nothing; it only waits for its parent (which
+                // may be the server) to collect its exit status.
+                let zombie = s
+                    .lines()
+                    .find_map(|l| l.strip_prefix("State:"))
+                    .is_some_and(|st| st.trim_start().starts_with('Z'));
+                !zombie
+                    && s.lines()
+                        .find_map(|l| l.strip_prefix("Uid:"))
+                        .is_some_and(|ids| ids.split_whitespace().any(|id| id == uid.to_string()))
             })
         })
 }

@@ -283,6 +283,9 @@ Layers, applied between fork and exec in this order:
    lease and back afterwards. Cleanup kills everything owned by the uid, via a
    forked helper that becomes the uid and calls `kill(-1, SIGKILL)`. A uid
    whose processes cannot be confirmed gone is quarantined, not reused.
+   Zombies are not counted, since they run nothing. Quarantined uids are
+   checked again at most every 30 s and return to the free queue once their
+   processes are gone.
 5. **rlimits**: `NOFILE`, `FSIZE`, `CPU`, `CORE`=0, and `NPROC` (only with
    separate uids, where it counts just that worker). No `RLIMIT_AS`, because
    SBCL reserves a large dynamic space.
