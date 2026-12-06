@@ -484,12 +484,27 @@ Implementation details (M4, `mp-pool`):
 
 ## 12. SBCL fork spawner — v1.1 (Q26)
 
-- A pure SBCL implementation: a mother image with a forking loop using
-  `sb-posix:fork`. In the child, `unshare` / `setuid` / seccomp / rlimits are
-  applied via `sb-alien`. No goemaxima C shim.
-- The same isolation conformance test suite runs against both spawners.
-- Parallel-startup calibration is effectively moot in this mode. The mother's
-  memory is accounted once.
+Measured on a 4-core machine with the same image and readiness protocol, without the sandbox:
+
+| | exec | fork |
+|---|---|---|
+| 1 worker ready | 35 ms | 7.5 ms |
+| 8 workers ready in parallel | 81 ms | 19 ms |
+| PSS of a waiting worker | ~17–20 MiB | ~6 MiB |
+| of which private | 13 MiB | 0.6 MiB |
+
+Decisions (2026-12-06):
+- **Opt-in per endpoint.** `[pool] spawner = "exec" | "fork"` sets the default (`exec`). An endpoint's `spawner` overrides it. Endpoints whose Maxima is not on SBCL always use exec, with an info log.
+- **Privileged mother.** One mother process per endpoint image runs the saved image as root. It keeps only `CAP_SETUID`, `CAP_SETGID` and `CAP_SYS_ADMIN`, and loads only the admin's STACK code. Untrusted input runs only in children, after they apply the full per-worker sandbox: the same uid, namespaces, rlimits, no_new_privs, seccomp and cgroup as exec workers.
+- **Fallback to exec.** If the mother cannot start or dies, the endpoint keeps serving through the exec spawner with a warning. The mother is restarted with backoff.
+
+How it works:
+- **One sandbox plan, two executors.** `mp-sandbox` turns a confinement into an ordered list of operations: join the cgroup, unshare, fork for the pid namespace, mounts, chdir, hostname, ids, rlimits, no_new_privs, seccomp. Each operation carries its failure-report step code. The exec path runs the list in Rust between fork and exec. The fork path renders it as an s-expression and the mother's child interprets it with `sb-alien` system calls. Order and content have a single source, and the Lisp side does no policy.
+- **Mother protocol.** The server spawns the image with a `SOCK_SEQPACKET` socket as fd 3 and loads `mother.lisp` (built into the binary). For each worker it sends one message: the plan and the environment as text, plus `SCM_RIGHTS` descriptors (stdin read end, stdout write end, the report pipe, and the worker cgroup's `cgroup.procs`). The mother forks with `sb-posix:fork` and replies with the pid. The child closes the control socket, makes the descriptors its stdio, runs the plan, closes everything else, rebuilds its Lisp streams and returns to the Maxima REPL. From there the readiness and execution protocol is the exec spawner's (§8).
+- **Reaping.** The mother reaps its children (waitpid, polled). The server kills through the confinement (cgroup kill or uid sweep) and the pid, as for exec workers. A worker's exit shows as EOF on its stdout.
+- **Memory.** The mother's memory is accounted once per endpoint. Pages a child shares with the mother stay charged to the mother's cgroup, so a worker's cgroup only sees what it writes itself. Parallel-startup calibration still runs but is mostly moot.
+- **Lifetime.** A mother belongs to one image generation. A reload that changes the image stops the old mother along with the old image.
+- **Conformance.** The same `mp_sandbox::conformance` checks run through the mother. In test mode the child ends its plan with `execve` of the check script instead of returning to the REPL.
 
 ## 13. Workspace layout and testing (Q38)
 
