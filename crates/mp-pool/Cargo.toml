@@ -1,9 +1,23 @@
 [package]
 name = "mp-pool"
-description = "MaximaPool: Spawners and the self-tuning pool controller (milestone 4)."
+description = "MaximaPool: spawners and the self-tuning pool controller."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+mp-config.workspace = true
+mp-maxima.workspace = true
+mp-sandbox.workspace = true
+libc.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+tracing-subscriber.workspace = true
+tokio = { workspace = true, features = ["test-util"] }

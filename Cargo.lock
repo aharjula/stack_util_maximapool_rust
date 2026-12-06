@@ -344,6 +344,19 @@ dependencies = [
 [[package]]
 name = "mp-pool"
 version = "0.1.0"
+dependencies = [
+ "libc",
+ "mp-config",
+ "mp-maxima",
+ "mp-sandbox",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
 
 [[package]]
 name = "mp-sandbox"

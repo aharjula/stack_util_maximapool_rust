@@ -307,6 +307,49 @@ No manual pool-size tuning.
   above the baseline, cut the limit by about 25%. If it stays near the baseline
   for about 60 s, raise it by 1.
 
+Implementation details (M4, `mp-pool`):
+
+- **Spawner trait:** `Spawner::spawn(endpoint, image) -> Worker` (ready), and
+  `Worker::execute(self, req)` is single-use. Dropping a worker kills it and
+  removes its directory. The controller is generic over the spawner and uses
+  `tokio::time`, so it is tested with a fake spawner under a paused clock
+  (`tests/controller.rs`). `tests/real_exec.rs` (ignored) runs the exec spawner
+  and the pool against a real Maxima. With all four test Lisps, startup is
+  25–65 ms and PSS is 17–40 MB per worker.
+- **Capacity:** at each memory sample, capacity = available + the pool's own
+  workers (ready ones as measured, starting and in-use ones as estimated). The
+  pooled budget is `pooled_memory_share` of that. An endpoint's worker estimate
+  is an EWMA of measured PSS, with a default until the first measurement.
+- **Allocation:** floors are handed out round-robin, busiest endpoint first.
+  The rest goes one worker at a time to the endpoint with the highest
+  `λ / (extra + 1)` that is below its target. Queued requests count towards
+  the target (`target ≥ waiting`).
+- **One-worker guarantee:** if even the floors don't fit, every ready endpoint
+  is still allowed one worker, and its first worker starts regardless of memory.
+- **Spawning order:** endpoints with waiting requests first, then the largest
+  shortfall. Each spawn is limited by the parallel startup limit and by the
+  remaining budget.
+- **Failures:** a failed startup backs off exponentially (2 s … 30 s) and is
+  shown in the status (`last_spawn_error`).
+- **Calibration:** batch timings are not used for the startup statistics,
+  because the batches are oversubscribed on purpose. The baseline is the median
+  of the first 5 normal startups after an image (re)load. The result goes to
+  `<state_dir>/calibration.json`; when that file exists, the saved limit is used
+  and calibration is skipped. Afterwards, ready workers more than twice an
+  endpoint's allowance are trimmed.
+- **AIMD details:** decisions are at least 10 s apart and use only endpoints
+  that had a startup in the last 60 s. The limit grows only if it was actually
+  the bottleneck (a spawn was held back) in the last 60 s.
+- **Generations:** `set_building`, `set_ready` and `set_failed` start a new
+  generation. Old ready workers are killed, and late startups from an old
+  generation are discarded, so an old image never serves after a reload.
+- **Exec worker output:** the startup nonce and the completion nonce are printed
+  with `print(sconcat(a, b))`, so the literal never appears in the input echo.
+  Output past the startup nonce is kept for the request. On a timeout, the
+  output read so far plus anything left in the pipe is returned. Plot files are
+  everything left in `output/`, capped at 64 MiB, and the output is capped at
+  64 MiB as well.
+
 ## 11. Logging (Q36)
 
 - Structured logging via `tracing` (text or JSON).

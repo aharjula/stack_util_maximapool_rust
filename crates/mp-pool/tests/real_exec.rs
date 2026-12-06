@@ -1,0 +1,208 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! The exec spawner and the pool against a real Maxima and STACK checkout.
+//!
+//! Ignored by default because the image build takes minutes. Run with
+//! `cargo test -p mp-pool --test real_exec -- --ignored --nocapture`.
+//! `MP_TEST_MAXIMA` selects the binary (default: `maxima` from PATH) and
+//! `MP_TEST_STACK` the STACK source tree (default: ../moodle-qtype_stack).
+//! `MP_TEST_LISP` picks the Lisp where the binary has several.
+//! Runs without isolation, as the current user.
+
+use mp_config::binaries::find_in_path;
+use mp_config::discover_endpoints;
+use mp_maxima::image::{BuildRequest, ensure_image};
+use mp_maxima::probe::probe_binary;
+use mp_maxima::select::select_installation;
+use mp_maxima::stack_sources::supported_maxima_versions;
+use mp_pool::exec::ExecSpawner;
+use mp_pool::memory::SystemMemory;
+use mp_pool::pool::Calibration;
+use mp_pool::{ExecRequest, ExecStatus, Pool, PoolSettings, Spawner, Worker};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+fn req(input: &str, timeout_ms: u64) -> ExecRequest {
+    ExecRequest {
+        input: input.into(),
+        timeout: Duration::from_millis(timeout_ms),
+        url_base: Some("https://example.invalid/plots/".into()),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a real Maxima and takes minutes"]
+async fn exec_spawner_and_pool() {
+    let maxima = std::env::var_os("MP_TEST_MAXIMA")
+        .map(PathBuf::from)
+        .or_else(|| find_in_path("maxima", std::env::var_os("PATH").as_deref()))
+        .expect("no maxima");
+    let stack = std::env::var_os("MP_TEST_STACK")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            PathBuf::from(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../../moodle-qtype_stack"
+            ))
+        });
+
+    let root = tempfile::tempdir().unwrap();
+    let ep = root.path().join("endpoints/test");
+    std::fs::create_dir_all(&ep).unwrap();
+    std::os::unix::fs::symlink(&stack, ep.join("stack")).unwrap();
+    std::fs::copy(
+        concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../mp-maxima/tests/fixtures/maximalocal-server.mac"
+        ),
+        ep.join("maximalocal.mac"),
+    )
+    .unwrap();
+    if let Ok(lisp) = std::env::var("MP_TEST_LISP") {
+        std::fs::write(ep.join("endpoint.toml"), format!("lisp = \"{lisp}\"\n")).unwrap();
+    }
+    let state = root.path().join("state");
+    let tmp = root.path().join("tmp");
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    let probe = probe_binary(
+        &maxima,
+        &tmp,
+        Duration::from_secs(60),
+        &mp_sandbox::NoIsolation,
+    )
+    .await;
+    assert!(probe.errors.is_empty(), "{:?}", probe.errors);
+    let d = discover_endpoints(&root.path().join("endpoints")).unwrap();
+    let src = d.get("test").unwrap().outcome.clone().unwrap();
+    let supported =
+        supported_maxima_versions(&std::fs::read_to_string(&src.settings_php).unwrap()).unwrap();
+    let probes = [probe];
+    let install = select_installation(&probes, &supported, &src.config).unwrap();
+    let built = ensure_image(&BuildRequest {
+        source: &src,
+        install,
+        state_dir: &state,
+        gnuplot: "gnuplot",
+        build_timeout: Duration::from_secs(600),
+        smoke_timeout: Duration::from_secs(60),
+        force: false,
+        isolation: &mp_sandbox::NoIsolation,
+    })
+    .await
+    .outcome
+    .unwrap_or_else(|e| panic!("{e} (log: {:?})", e.log));
+    let manifest = built.manifest().clone();
+
+    let spawner = ExecSpawner::new(
+        tmp.clone(),
+        Arc::new(mp_sandbox::NoIsolation),
+        Duration::from_secs(60),
+    );
+
+    // A plain evaluation, with a plot.
+    let t0 = Instant::now();
+    let w = spawner.spawn("test", &manifest).await.unwrap();
+    eprintln!("startup {:?}, PSS {:?}", t0.elapsed(), w.memory_bytes());
+    assert!(w.memory_bytes().is_some_and(|m| m > 1 << 20));
+    let t0 = Instant::now();
+    let r = w
+        .execute(req(
+            "a:6*7; print(sconcat(\"URL:\", URL_BASE))$ p:plot(x^3,[x,-1,1]);",
+            10_000,
+        ))
+        .await;
+    eprintln!("execute {:?}: {:?}\n{}", t0.elapsed(), r.status, r.output);
+    assert_eq!(r.status, ExecStatus::Completed);
+    assert!(r.output.contains("42"), "{}", r.output);
+    assert!(
+        r.output.contains("URL:https://example.invalid/plots/"),
+        "{}",
+        r.output
+    );
+    assert!(
+        r.files
+            .iter()
+            .any(|(n, b)| n.ends_with(".svg") && !b.is_empty()),
+        "{:?}",
+        r.files.iter().map(|f| &f.0).collect::<Vec<_>>()
+    );
+
+    // A timeout keeps the partial output.
+    let w = spawner.spawn("test", &manifest).await.unwrap();
+    let t0 = Instant::now();
+    let r = w
+        .execute(req(
+            "print(\"before\")$ for i:1 while true do i:i+1;",
+            1_500,
+        ))
+        .await;
+    eprintln!(
+        "timeout case {:?} after {:?}: {}",
+        r.status,
+        t0.elapsed(),
+        r.output
+    );
+    assert_eq!(r.status, ExecStatus::TimedOut);
+    assert!(t0.elapsed() < Duration::from_secs(5), "{:?}", t0.elapsed());
+    assert!(r.output.contains("before"), "{}", r.output);
+
+    // quit() ends the process early: completed, output so far.
+    let w = spawner.spawn("test", &manifest).await.unwrap();
+    let r = w.execute(req("print(\"bye\")$ quit();", 10_000)).await;
+    assert_eq!(r.status, ExecStatus::Completed);
+    assert!(r.output.contains("bye"), "{}", r.output);
+
+    // Every per-process directory is gone.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        std::fs::read_dir(&tmp)
+            .unwrap()
+            .filter(|e| e.as_ref().unwrap().path().is_dir())
+            .count(),
+        0
+    );
+
+    // The pool around the real spawner, with a small floor.
+    let settings = PoolSettings {
+        pooled_memory_share: 0.5,
+        default_floor: 3,
+        ready_max_age: Duration::from_secs(3600),
+        queue_wait_limit: Duration::from_secs(60),
+        tick: Duration::from_millis(200),
+        memory_sample_every: Duration::from_secs(1),
+        default_worker_memory: manifest_memory_guess(),
+        calibration: Calibration::Fixed(4),
+        calibration_file: None,
+    };
+    let pool = Pool::new(spawner, Arc::new(SystemMemory::new()), settings);
+    pool.set_ready("test", manifest, None);
+    let t0 = Instant::now();
+    let mut handles = Vec::new();
+    for i in 0..8 {
+        let p = pool.clone();
+        handles.push(tokio::spawn(async move {
+            let lease = p.acquire("test").await.unwrap();
+            lease.execute(req(&format!("{i}*1000+1;"), 10_000)).await
+        }));
+    }
+    for (i, h) in handles.into_iter().enumerate() {
+        let r = h.await.unwrap();
+        assert_eq!(r.status, ExecStatus::Completed);
+        assert!(
+            r.output.contains(&format!("{}", i * 1000 + 1)),
+            "{}",
+            r.output
+        );
+    }
+    eprintln!("8 requests through the pool in {:?}", t0.elapsed());
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let st = pool.status();
+    eprintln!("{}", serde_json::to_string_pretty(&st).unwrap());
+    assert!(st.endpoints[0].ready >= 3);
+    pool.shutdown();
+}
+
+fn manifest_memory_guess() -> u64 {
+    128 << 20
+}
