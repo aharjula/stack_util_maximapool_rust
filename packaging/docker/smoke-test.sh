@@ -7,7 +7,10 @@
 #   packaging/docker/smoke-test.sh <qtype_stack checkout> [maximalocal.mac]
 #   (without maximalocal.mac, the server generates it from the STACK sources)
 #
-# Needs docker (root or the docker group). Set SKIP_BUILD=1 to reuse the
+# Needs docker (root or the docker group). Set SPAWNER=fork to run both
+# modes with the fork spawner (the image's own configuration uses exec):
+# the endpoint must then fork, and the sandbox checks also run through its
+# mother. Set SKIP_BUILD=1 to reuse the
 # image, IMAGE to name it, BUILD_ARGS for extra 'docker build' arguments,
 # MAXIMA_SOURCES to a directory of maxima-<version>.tar.gz files to build
 # from instead of downloading.
@@ -53,8 +56,16 @@ cp -r "$STACK/stack/maxima" "$EP/stack/stack/"
 cp "$STACK/stack/cas/installhelper.class.php" "$STACK/stack/cas/casstring.units.class.php" "$EP/stack/stack/cas/"
 if [ -n "$ML" ]; then cp "$ML" "$EP/maximalocal.mac"; fi
 
+# The image's configuration, with the spawner switched if asked for.
+SPAWNER=${SPAWNER:-}
+docker run --rm --entrypoint cat "$IMAGE" /etc/maximapool/maximapool.toml > "$WORK/full.toml"
+if [ -n "$SPAWNER" ]; then
+  sed -i "s/^spawner = .*/spawner = \"$SPAWNER\"/" "$WORK/full.toml"
+  grep -q "^spawner = \"$SPAWNER\"" "$WORK/full.toml" || { echo "cannot set the spawner in the image's configuration" >&2; exit 1; }
+  echo "== spawner: $SPAWNER"
+fi
 # A configuration for Docker's default privileges.
-docker run --rm --entrypoint cat "$IMAGE" /etc/maximapool/maximapool.toml > "$WORK/reduced.toml"
+cp "$WORK/full.toml" "$WORK/reduced.toml"
 cat >> "$WORK/reduced.toml" <<'TOML'
 
 [isolation]
@@ -81,7 +92,18 @@ check_mode() {
   local name=$1 config=$2; shift 2
   echo; echo "== $name"
   echo "-- sandbox-check"
-  if create mp-smoke-check "$config" "$@" -- sandbox-check && docker start -a mp-smoke-check 2>&1 | tail -25 \
+  if [ "$SPAWNER" = fork ]; then
+    # The checks through the mother need the endpoint's image: build it in
+    # the same container first.
+    if create mp-smoke-check "$config" "$@" --entrypoint /bin/sh -- \
+         -c 'maximapool build >/dev/null && exec maximapool sandbox-check --fork stack' \
+       && docker start -a mp-smoke-check 2>&1 | tail -40 \
+       && [ "$(docker inspect -f '{{.State.ExitCode}}' mp-smoke-check)" = 0 ]; then
+      ok "sandbox-check, also through the fork spawner"
+    else
+      bad "sandbox-check (fork)"
+    fi
+  elif create mp-smoke-check "$config" "$@" -- sandbox-check && docker start -a mp-smoke-check 2>&1 | tail -25 \
      && [ "$(docker inspect -f '{{.State.ExitCode}}' mp-smoke-check)" = 0 ]; then
     ok "sandbox-check"
   else
@@ -110,7 +132,12 @@ check_mode() {
   z=$(docker exec mp-smoke sh -c 'grep -l "^State:.*Z" /proc/[0-9]*/status 2>/dev/null | wc -l')
   if [ "$z" = 0 ]; then ok "no zombies"; else bad "$z zombie(s)"; docker exec mp-smoke sh -c 'grep -H "^Name\|^PPid" $(grep -l "^State:.*Z" /proc/[0-9]*/status)'; fi
   echo "-- status"
-  docker exec mp-smoke maximapool status || bad "status"
+  docker exec mp-smoke maximapool status | tee "$WORK/status" || bad "status"
+  if [ "$SPAWNER" = fork ]; then
+    if grep -q "forked" "$WORK/status"; then ok "the endpoint forks its workers"; else bad "the endpoint does not fork"; fi
+    r=$(curl -s -o /dev/null -w "%{http_code}" --data "input=p%3Aplot(x%5E2%2C%5Bx%2C-1%2C1%5D)%3B&timeout=10000&ploturlbase=https%3A%2F%2Fm.example%2Fplots%2F" "http://127.0.0.1:$PORT/stack")
+    if [ "$r" = 200 ]; then ok "plot from a forked worker"; else bad "plot request: HTTP $r"; fi
+  fi
   echo "-- reload"
   if docker exec mp-smoke maximapool reload; then ok "reload"; else bad "reload"; fi
   echo "-- processes"
@@ -124,7 +151,7 @@ check_mode() {
   docker rm mp-smoke >/dev/null
 }
 
-check_mode "all layers: --cap-add SYS_ADMIN --security-opt apparmor=unconfined" "" \
+check_mode "all layers: --cap-add SYS_ADMIN --security-opt apparmor=unconfined" "$WORK/full.toml" \
   --cap-add SYS_ADMIN --security-opt apparmor=unconfined
 check_mode "Docker's default privileges, namespaces and cgroups off" "$WORK/reduced.toml"
 
