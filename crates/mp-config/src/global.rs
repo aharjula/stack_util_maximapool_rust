@@ -17,7 +17,8 @@
 //!   concurrency, per-worker memory (1 GiB) and process limits, how long
 //!   a ready worker may wait (1 h), and the largest request body (2 MiB);
 //! * `[pool]`: the share of memory for ready workers (half), the default
-//!   floor of ready workers per endpoint (10) and the default spawner. Pool
+//!   floor of ready workers per endpoint (10) and the default spawner (fork,
+//!   which falls back to exec for images not on SBCL). Pool
 //!   sizes and the number of parallel startups are not configured: the
 //!   server finds them itself;
 //! * `[isolation]`: one switch per layer, and the worker uid range;
@@ -158,7 +159,7 @@ impl Default for PoolConfig {
         PoolConfig {
             pooled_memory_share: 0.5,
             default_floor: 10,
-            spawner: SpawnerKind::Exec,
+            spawner: SpawnerKind::Fork,
         }
     }
 }
@@ -168,11 +169,11 @@ impl Default for PoolConfig {
 #[serde(rename_all = "lowercase")]
 pub enum SpawnerKind {
     /// Each worker is a fresh exec of the endpoint's image.
-    #[default]
     Exec,
     /// Workers are forked from a mother process running the image: faster
     /// startup and far less memory per worker. SBCL images only; others use
-    /// exec.
+    /// exec. The default.
+    #[default]
     Fork,
 }
 

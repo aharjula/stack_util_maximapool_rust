@@ -36,11 +36,12 @@ max_request_body = "2MiB"
 [pool]
 pooled_memory_share = 0.5
 default_floor = 10
-# "exec": each worker starts the endpoint's image. "fork": workers are forked
-# from one mother process per endpoint, so they start several times faster
-# and share most of their memory with it. SBCL images only (others use exec);
-# an endpoint's endpoint.toml can set its own spawner.
-spawner = "exec"
+# "fork": workers are forked from one mother process per endpoint, so they
+# start several times faster and share most of their memory with it. SBCL
+# images only; endpoints on GCL or CLISP use exec by themselves. "exec":
+# each worker starts the endpoint's image. An endpoint's endpoint.toml can
+# set its own spawner.
+spawner = "fork"
 
 [isolation]
 uid_range = { first = 1900000000, count = 1000 }   # must belong to nothing else

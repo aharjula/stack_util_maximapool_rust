@@ -753,10 +753,13 @@ mod tests {
             Action::Build { added: false },
             "a failed endpoint is retried"
         );
-        let mut fork = desired.clone();
-        fork.spawner = mp_config::global::SpawnerKind::Fork;
+        let mut other = desired.clone();
+        other.spawner = match desired.spawner {
+            mp_config::global::SpawnerKind::Fork => mp_config::global::SpawnerKind::Exec,
+            mp_config::global::SpawnerKind::Exec => mp_config::global::SpawnerKind::Fork,
+        };
         assert_eq!(
-            classify(Some(&info(Some("a"))), Some(&fork), Ok("a")),
+            classify(Some(&info(Some("a"))), Some(&other), Ok("a")),
             Action::Build { added: false },
             "another spawner needs a new pool image"
         );
