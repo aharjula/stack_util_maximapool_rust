@@ -14,11 +14,6 @@ state_dir = "/var/lib/maximapool"
 tmp_dir = "/run/maximapool/tmp"
 admin_socket = "/run/maximapool/admin.sock"
 
-# The fork spawner has not been verified inside a container yet; remove this
-# to try it (it is the default elsewhere).
-[pool]
-spawner = "exec"
-
 [logging]
 format = "text"
 level = "info"

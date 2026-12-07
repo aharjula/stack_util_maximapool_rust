@@ -194,10 +194,9 @@ The script builds the image, then checks both modes in turn: all layers, and def
 - `status` and `reload`.
 - A graceful stop.
 
-The image's configuration uses the exec spawner, because the fork spawner
-has not been verified in a container yet. To check it, run the script with
-`SPAWNER=fork` (with `sudo`, pass it as `sudo SPAWNER=fork packaging/docker/smoke-test.sh ...`).
-Both modes then use the fork spawner. The script checks that the endpoint
-really forks its workers and that a plot comes back from a forked worker,
-and runs `sandbox-check --fork`, which repeats the sandbox checks through
-the mother.
+Both modes use the fork spawner, the default, as the image's configuration
+does. The script checks that the endpoint really forks its workers and that
+a plot comes back from a forked worker, and runs `sandbox-check --fork`,
+which repeats the sandbox checks through the mother. To check the exec
+spawner instead, set `SPAWNER=exec` (with `sudo`, pass it as
+`sudo SPAWNER=exec packaging/docker/smoke-test.sh ...`).

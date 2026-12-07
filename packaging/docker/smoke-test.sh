@@ -7,10 +7,10 @@
 #   packaging/docker/smoke-test.sh <qtype_stack checkout> [maximalocal.mac]
 #   (without maximalocal.mac, the server generates it from the STACK sources)
 #
-# Needs docker (root or the docker group). Set SPAWNER=fork to run both
-# modes with the fork spawner (the image's own configuration uses exec):
-# the endpoint must then fork, and the sandbox checks also run through its
-# mother. Set SKIP_BUILD=1 to reuse the
+# Needs docker (root or the docker group). The image's configuration uses
+# the default spawner, fork: the endpoint must fork its workers, and the
+# sandbox checks also run through its mother. Set SPAWNER=exec to check
+# the exec spawner instead. Set SKIP_BUILD=1 to reuse the
 # image, IMAGE to name it, BUILD_ARGS for extra 'docker build' arguments,
 # MAXIMA_SOURCES to a directory of maxima-<version>.tar.gz files to build
 # from instead of downloading.
@@ -56,14 +56,17 @@ cp -r "$STACK/stack/maxima" "$EP/stack/stack/"
 cp "$STACK/stack/cas/installhelper.class.php" "$STACK/stack/cas/casstring.units.class.php" "$EP/stack/stack/cas/"
 if [ -n "$ML" ]; then cp "$ML" "$EP/maximalocal.mac"; fi
 
-# The image's configuration, with the spawner switched if asked for.
-SPAWNER=${SPAWNER:-}
+# The image's configuration, with the spawner set.
+SPAWNER=${SPAWNER:-fork}
 docker run --rm --entrypoint cat "$IMAGE" /etc/maximapool/maximapool.toml > "$WORK/full.toml"
-if [ -n "$SPAWNER" ]; then
-  sed -i "s/^spawner = .*/spawner = \"$SPAWNER\"/" "$WORK/full.toml"
-  grep -q "^spawner = \"$SPAWNER\"" "$WORK/full.toml" || { echo "cannot set the spawner in the image's configuration" >&2; exit 1; }
-  echo "== spawner: $SPAWNER"
+sed -i '/^spawner = /d' "$WORK/full.toml"
+if grep -q '^\[pool\]' "$WORK/full.toml"; then
+  sed -i "s/^\[pool\]\$/[pool]\nspawner = \"$SPAWNER\"/" "$WORK/full.toml"
+else
+  printf '\n[pool]\nspawner = "%s"\n' "$SPAWNER" >> "$WORK/full.toml"
 fi
+grep -q "^spawner = \"$SPAWNER\"" "$WORK/full.toml" || { echo "cannot set the spawner in the image's configuration" >&2; exit 1; }
+echo "== spawner: $SPAWNER"
 # A configuration for Docker's default privileges.
 cp "$WORK/full.toml" "$WORK/reduced.toml"
 cat >> "$WORK/reduced.toml" <<'TOML'
