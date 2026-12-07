@@ -9,6 +9,13 @@ tmp_dir = "/run/maximapool/tmp"
 admin_socket = "/run/maximapool/admin.sock"
 # admin_group = "maximapool-admin"
 
+# gnuplot used for plots; a bare name is looked up in PATH.
+gnuplot = "gnuplot"
+
+# Top-level settings end here: everything below belongs to a section. Keep
+# new top-level settings above this line, or uncommenting the tls or maxima
+# sections below would take them in.
+
 # [tls]
 # cert = "/etc/maximapool/tls/cert.pem"
 # key = "/etc/maximapool/tls/key.pem"
@@ -16,9 +23,6 @@ admin_socket = "/run/maximapool/admin.sock"
 # Maxima binaries to probe. If none are listed, 'maxima' from PATH is tried.
 # [[maxima]]
 # path = "/opt/maxima-5.47.0-sbcl/bin/maxima"
-
-# gnuplot used for plots; a bare name is looked up in PATH.
-gnuplot = "gnuplot"
 
 [limits]
 default_request_timeout = "3s"
