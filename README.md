@@ -90,7 +90,7 @@ sudo install -m 0755 target/release/maximapool /usr/local/bin/maximapool
 sudo install -d /etc/maximapool/endpoints
 sudo install -m 0644 packaging/maximapool.example.toml /etc/maximapool/maximapool.toml
 sudo install -m 0644 packaging/systemd/maximapool.service /etc/systemd/system/
-sudo install -m 0644 packaging/systemd/maximapool.sysusers /etc/sysusers.d/maximapool.conf
+sudo install -D -m 0644 packaging/systemd/maximapool.sysusers /etc/sysusers.d/maximapool.conf
 sudo systemd-sysusers
 sudo systemctl daemon-reload
 ```
@@ -107,8 +107,6 @@ admin_group = "maximapool-admin"      # who may run 'maximapool status' and 'rel
 [[maxima]]                            # one entry per Maxima installation
 path = "/opt/maxima-5.49.0/bin/maxima"
 
-[pool]
-spawner = "fork"                      # optional: faster startups for SBCL images
 ```
 
 If no `[[maxima]]` entry is given, `maxima` from `PATH` is used, with a
@@ -167,7 +165,13 @@ so per endpoint, and requests queue until it is done.
 In STACK's settings, set the platform to *Server* and the Maxima server URL
 to the endpoint, for example `http://maximapool.internal:8080/stack-4.9/`.
 STACK's healthcheck page then confirms the connection. Each endpoint's
-status page is at the same URL, opened in a browser.
+status page is at the same URL, opened in a browser. It shows the pool,
+the image, and request statistics: outcomes, and the mean, largest value
+and percentiles of the queue wait, evaluation time, and request and
+response sizes. The same statistics are at `/metrics` for Prometheus,
+as histograms. To run on a port below 1024, such as 80, set `listen`
+accordingly; the packaged unit allows it, and the server gives up the
+permission right after opening the port.
 
 ### After changes
 

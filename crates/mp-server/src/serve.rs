@@ -85,8 +85,15 @@ fn setup_and_run(cfg: GlobalConfig, config_path: PathBuf) -> Result<(), String> 
     if swept > 0 {
         tracing::info!("removed {swept} worker directories left by an earlier run");
     }
-    let listener = std::net::TcpListener::bind(cfg.listen)
-        .map_err(|e| format!("cannot listen on {}: {e}", cfg.listen))?;
+    let listener = std::net::TcpListener::bind(cfg.listen).map_err(|e| {
+        let hint = if e.kind() == std::io::ErrorKind::PermissionDenied && cfg.listen.port() < 1024 {
+            " (a port below 1024 needs CAP_NET_BIND_SERVICE: add it to CapabilityBoundingSet= \
+             in the systemd unit, as the packaged unit does; the server drops it after binding)"
+        } else {
+            ""
+        };
+        format!("cannot listen on {}: {e}{hint}", cfg.listen)
+    })?;
     listener.set_nonblocking(true).map_err(|e| e.to_string())?;
     let tls = cfg.tls.as_ref().map(crate::tls::load).transpose()?;
     let admin = crate::admin::bind(&cfg.admin_socket, cfg.admin_group.as_deref())?;

@@ -38,7 +38,7 @@ sudoedit /etc/maximapool/maximapool.toml     # [[maxima]] paths, listen, admin_g
 
 # Service and the admin group
 sudo install -m 0644 packaging/systemd/maximapool.service /etc/systemd/system/
-sudo install -m 0644 packaging/systemd/maximapool.sysusers /etc/sysusers.d/maximapool.conf
+sudo install -D -m 0644 packaging/systemd/maximapool.sysusers /etc/sysusers.d/maximapool.conf
 sudo systemd-sysusers
 sudo systemctl daemon-reload
 ```
