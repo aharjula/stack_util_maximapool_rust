@@ -450,11 +450,30 @@ async fn pages_health_and_metrics() {
         "maximapool_requests_total{endpoint=\"stack\",outcome=\"timeout\"} 1",
         "maximapool_health_checks_total{endpoint=\"stack\",result=\"ok\"} 2",
         "maximapool_execution_seconds_count{endpoint=\"stack\"} 2",
+        "maximapool_execution_seconds_bucket{endpoint=\"stack\",le=\"0.005\"}",
+        "maximapool_request_size_bytes_count{endpoint=\"stack\"} 2",
+        "maximapool_request_size_bytes_bucket{endpoint=\"stack\",le=\"256\"} 2",
+        "maximapool_response_size_bytes_count{endpoint=\"stack\"} 2",
         "maximapool_endpoint_ready{endpoint=\"stack\"} 1",
         "maximapool_isolation_layer{layer=\"seccomp\"} 1",
     ] {
         assert!(m.contains(line), "missing {line}\n{m}");
     }
+    // The endpoint page shows the same statistics.
+    let (_, _, body) = call(&s.router, get("/stack/?format=json")).await;
+    let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let r = &v["requests"];
+    assert_eq!(r["outcomes"]["ok"], 1, "{r}");
+    assert_eq!(r["outcomes"]["timeout"], 1, "{r}");
+    assert_eq!(r["health_checks"]["ok"], 2, "{r}");
+    assert_eq!(r["execution"]["count"], 2, "{r}");
+    assert_eq!(r["execution"]["unit"], "seconds", "{r}");
+    assert_eq!(r["request_size"]["count"], 2, "{r}");
+    assert_eq!(r["request_size"]["p50"], 256, "{r}");
+    assert!(r["request_size"]["max"].as_f64().unwrap() > 40.0, "{r}");
+    assert_eq!(r["response_size"]["unit"], "bytes", "{r}");
+    let (_, _, html) = call(&s.router, get("/stack/")).await;
+    assert!(String::from_utf8_lossy(&html).contains("response_size"));
     assert_eq!(call(&s.router, get("/healthz")).await.0, StatusCode::OK);
     assert_eq!(call(&s.router, get("/readyz")).await.0, StatusCode::OK);
     assert_eq!(

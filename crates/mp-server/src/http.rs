@@ -12,7 +12,7 @@
 //! |---|---|
 //! | `POST /<name>` or `POST /<name>/` | an evaluation, see below |
 //! | `GET /` | an overview of all endpoints; endpoints with authentication show only their name and state |
-//! | `GET /<name>/` | the endpoint's status page: pool sizes, request rate, startup times, memory, its image and build warnings, the active isolation layers. JSON with `Accept: application/json` or `?format=json` |
+//! | `GET /<name>/` | the endpoint's status page: pool sizes, request rate, startup times, memory, its image and build warnings, the active isolation layers, and the request statistics of `/metrics` (outcomes; queue wait, execution time, request and response sizes as mean, largest and percentiles). JSON with `Accept: application/json` or `?format=json` |
 //! | `GET /<name>/?health=1` | a real evaluation through the pool, as in goemaxima |
 //! | `GET /metrics` | Prometheus metrics, see [`crate::metrics`] |
 //! | `GET /healthz` | `200` while the process runs |
@@ -258,6 +258,7 @@ async fn evaluate<S: Spawner>(
             );
         }
     };
+    m.request_size.observe_value(body.len() as u64);
     let f = form(&body, query.as_deref());
     let Some(input) = f.get("input").filter(|i| !i.trim().is_empty()) else {
         m.count(Outcome::BadRequest);
@@ -289,6 +290,11 @@ async fn evaluate<S: Spawner>(
     let started = Instant::now();
     let (outcome, response, result) = run(&app, &name, &m, req.clone()).await;
     m.count(outcome);
+    if result.is_some() {
+        if let Some(n) = axum::body::HttpBody::size_hint(response.body()).exact() {
+            m.response_size.observe_value(n);
+        }
+    }
     let elapsed = started.elapsed();
     match outcome {
         Outcome::Ok => {
@@ -464,6 +470,7 @@ async fn endpoint_get<S: Spawner>(
         "max_request_timeout_ms": info.max_request_timeout.as_millis() as u64,
         "authentication": info.auth.is_some(),
         "pool": pool,
+        "requests": app.metrics.endpoint(&name).summary(),
         "server": {
             "version": app.server.version,
             "isolation": layers_json(&app.server.isolation),
