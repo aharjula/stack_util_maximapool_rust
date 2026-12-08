@@ -19,7 +19,8 @@
 //! Worker startups are kept by the pool ([`mp_pool::Pool::startup_histograms`])
 //! and shown as `maximapool_worker_startup_seconds`, labelled with how many
 //! startups were running when each began (`parallel`, itself included, 8
-//! meaning 8 or more), next to the calibrated parallel startup limit, the
+//! meaning 8 or more), and by step (`maximapool_worker_startup_phase_seconds`,
+//! see [`mp_pool::exec::STARTUP_PHASES`]), next to the calibrated parallel startup limit, the
 //! CPU count and the load average. They show whether startups are slower
 //! because many start at once or because the machine is busy.
 //! Nothing here records inputs or outputs.
@@ -148,6 +149,7 @@ impl Metrics {
         &self,
         pool: &PoolStatus,
         startups: &[(String, Arc<Vec<Histogram>>)],
+        phases: &[(&'static str, &Histogram)],
         layers: &[(&'static str, bool)],
     ) -> String {
         let mut o = String::new();
@@ -343,6 +345,22 @@ impl Metrics {
                     &mut o,
                     "maximapool_worker_startup_seconds",
                     &format!("endpoint=\"{}\",parallel=\"{}\"", esc(name), i + 1),
+                );
+            }
+        }
+        header(
+            &mut o,
+            "maximapool_worker_startup_phase_seconds",
+            "histogram",
+            "Where worker startups spent their time, step by step (all endpoints). \
+             on_cpu, waiting_for_cpu and blocked split a forked worker's own time until ready.",
+        );
+        for (phase, h) in phases {
+            if h.count() > 0 {
+                h.render(
+                    &mut o,
+                    "maximapool_worker_startup_phase_seconds",
+                    &format!("phase=\"{phase}\""),
                 );
             }
         }

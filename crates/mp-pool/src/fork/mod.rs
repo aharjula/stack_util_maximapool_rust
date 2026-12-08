@@ -130,6 +130,15 @@ pub struct Mother {
     pid: std::sync::atomic::AtomicU32,
 }
 
+/// How a fork request spent its time, apart from the fork itself.
+pub struct ForkTiming {
+    /// Waiting for the mother, which forks one at a time.
+    pub queued: Duration,
+    /// The mother's time on a CPU and waiting for one while it forked, when
+    /// it was already running.
+    pub mother: Option<(Duration, Duration)>,
+}
+
 #[derive(Default)]
 struct State {
     running: Option<Running>,
@@ -182,7 +191,38 @@ impl Mother {
         stdio: ChildStdio,
         exec: Option<&[String]>,
     ) -> Result<u32, ForkError> {
+        self.fork_timed(plan, stdio, exec).await.0
+    }
+
+    /// [`Mother::fork`], also returning how long the request waited for
+    /// the mother (one fork at a time; starting the mother counts too) and
+    /// how the mother spent the fork.
+    pub async fn fork_timed(
+        &self,
+        plan: ForkPlan,
+        stdio: ChildStdio,
+        exec: Option<&[String]>,
+    ) -> (Result<u32, ForkError>, ForkTiming) {
+        let asked = Instant::now();
         let mut state = self.state.lock().await;
+        let queued = asked.elapsed();
+        let mother = state.running.as_ref().map(|r| r.pid);
+        let before = mother.and_then(schedstat);
+        let result = self.fork_locked(&mut state, plan, stdio, exec).await;
+        let after = mother.and_then(schedstat);
+        let mother = before
+            .zip(after)
+            .map(|((c0, w0), (c1, w1))| (c1.saturating_sub(c0), w1.saturating_sub(w0)));
+        (result, ForkTiming { queued, mother })
+    }
+
+    async fn fork_locked(
+        &self,
+        state: &mut State,
+        plan: ForkPlan,
+        stdio: ChildStdio,
+        exec: Option<&[String]>,
+    ) -> Result<u32, ForkError> {
         if state.running.is_none() {
             if state.retry_at.is_some_and(|t| Instant::now() < t) {
                 return Err(ForkError::Down("waiting before the next start".into()));
@@ -411,6 +451,17 @@ impl Mother {
 
 /// A pidfd for `pid`, opened right after the fork: from then on it refers
 /// to that process even if the pid is reused. `None` if it is gone already.
+/// A process's time on a CPU and waiting for one, from
+/// `/proc/<pid>/schedstat`.
+pub(crate) fn schedstat(pid: u32) -> Option<(Duration, Duration)> {
+    let s = std::fs::read_to_string(format!("/proc/{pid}/schedstat")).ok()?;
+    let mut f = s.split_whitespace().map(|v| v.parse::<u64>().ok());
+    Some((
+        Duration::from_nanos(f.next()??),
+        Duration::from_nanos(f.next()??),
+    ))
+}
+
 pub(crate) fn pidfd_open(pid: u32) -> Option<OwnedFd> {
     // SAFETY: pidfd_open returns a new descriptor or -1.
     let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::pid_t, 0) };

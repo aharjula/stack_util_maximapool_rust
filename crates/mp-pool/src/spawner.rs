@@ -80,6 +80,11 @@ pub trait Spawner: Send + Sync + 'static {
         let _ = image;
         0
     }
+
+    /// Where startups spent their time, by step, if the spawner times them.
+    fn startup_phases(&self) -> Vec<(&'static str, &crate::histogram::Histogram)> {
+        Vec::new()
+    }
 }
 
 /// A ready, single-use Maxima process. Dropping it kills it and cleans up.

@@ -596,6 +596,14 @@ pub fn overview_json<S: Spawner>(app: &App<S>, show_protected: bool) -> (Value, 
         "pool": {
             "parallel_startup_limit": status.parallel_limit,
             "parallel_startup_limit_calibrated": status.calibrated_limit,
+            "startup_phases": app
+                .pool
+                .spawner()
+                .startup_phases()
+                .into_iter()
+                .filter(|(_, h)| h.count() > 0)
+                .map(|(p, h)| (p.to_string(), h.summary()))
+                .collect::<serde_json::Map<_, _>>(),
             "cpus": std::thread::available_parallelism().map(|n| n.get()).ok(),
             "load_average": std::fs::read_to_string("/proc/loadavg")
                 .ok()
@@ -646,6 +654,7 @@ async fn metrics<S: Spawner>(State(app): State<Arc<App<S>>>) -> Response {
     let body = app.metrics.render(
         &app.pool.status(),
         &app.pool.startup_histograms(),
+        &app.pool.spawner().startup_phases(),
         &app.server.isolation,
     );
     (

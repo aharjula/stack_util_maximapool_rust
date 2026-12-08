@@ -249,10 +249,33 @@ fn serves_stack_requests() {
     assert_eq!(r.status, 200);
     assert_eq!(request(addr, "GET", "/readyz", "").status, 200);
     let m = request(addr, "GET", "/metrics", "");
-    assert!(
-        String::from_utf8_lossy(&m.body)
-            .contains("maximapool_requests_total{endpoint=\"stack\",outcome=\"ok\"} 2")
-    );
+    let m = String::from_utf8_lossy(&m.body);
+    assert!(m.contains("maximapool_requests_total{endpoint=\"stack\",outcome=\"ok\"} 2"));
+    // Startups are timed step by step; forked ones down to the CPU.
+    for phase in ["directory", "confine", "ready"] {
+        assert!(
+            m.contains(&format!(
+                "maximapool_worker_startup_phase_seconds_count{{phase=\"{phase}\"}}"
+            )),
+            "{phase}"
+        );
+    }
+    let forked = std::env::var("MP_TEST_SPAWNER").map_or(true, |s| s == "fork");
+    for phase in [
+        "mother_queue",
+        "fork",
+        "on_cpu",
+        "waiting_for_cpu",
+        "blocked",
+    ] {
+        assert_eq!(
+            m.contains(&format!(
+                "maximapool_worker_startup_phase_seconds_count{{phase=\"{phase}\"}}"
+            )),
+            forked,
+            "{phase}"
+        );
+    }
     assert_eq!(
         request(addr, "POST", "/nope", &stack_body("1;", 1000, "!ploturl!")).status,
         404

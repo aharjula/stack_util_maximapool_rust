@@ -55,7 +55,8 @@
 //! uid busy. After a request this runs on a blocking thread, so the response
 //! is not delayed by it.
 
-use crate::fork::{ChildStdio, ForkError, Mother, pidfd_open};
+use crate::fork::{ChildStdio, ForkError, Mother, pidfd_open, schedstat};
+use crate::histogram::{Histogram, Unit};
 use crate::spawner::{ExecRequest, ExecResult, ExecStatus, SpawnError, Spawner, Worker};
 use mp_maxima::image::Manifest;
 use mp_maxima::process::maxima_string;
@@ -83,6 +84,63 @@ pub struct ExecSpawner {
     /// How long a worker may take to become ready before it counts as failed.
     pub startup_timeout: Duration,
     counter: AtomicU64,
+    phases: StartupPhases,
+}
+
+/// Where successful worker startups spent their time, step by step (see
+/// [`STARTUP_PHASES`]).
+pub struct StartupPhases(Vec<Histogram>);
+
+/// The steps of a worker startup, as timed in [`StartupPhases`]:
+///
+/// - `directory`: creating the worker directory;
+/// - `confine`: preparing the sandbox (cgroup, uid, namespaces);
+/// - `mother_queue`: waiting for the mother, which forks one at a time;
+/// - `fork`: the mother forking the worker and answering;
+/// - `fork_mother_on_cpu`, `fork_mother_waiting_for_cpu`: the mother's time
+///   during `fork` running, and runnable but waiting for a CPU;
+/// - `exec`: starting the image's program (exec spawner);
+/// - `ready`: from the setup sent to the worker's answer;
+/// - `on_cpu`, `waiting_for_cpu`, `blocked`: the worker's own life until it
+///   answered (forked workers only, from `/proc/<pid>/schedstat`): running,
+///   runnable but waiting for a CPU, and neither (waiting for its input,
+///   for the disk, or in a page fault).
+pub const STARTUP_PHASES: [&str; 11] = [
+    "directory",
+    "confine",
+    "mother_queue",
+    "fork",
+    "fork_mother_on_cpu",
+    "fork_mother_waiting_for_cpu",
+    "exec",
+    "ready",
+    "on_cpu",
+    "waiting_for_cpu",
+    "blocked",
+];
+
+impl StartupPhases {
+    fn new() -> Self {
+        StartupPhases(
+            STARTUP_PHASES
+                .iter()
+                .map(|_| Histogram::new(Unit::StartupSeconds))
+                .collect(),
+        )
+    }
+
+    fn observe(&self, phase: &str, d: Duration) {
+        let i = STARTUP_PHASES
+            .iter()
+            .position(|p| *p == phase)
+            .expect("a known phase");
+        self.0[i].observe(d);
+    }
+
+    /// Each phase with its histogram, in [`STARTUP_PHASES`] order.
+    pub fn iter(&self) -> impl Iterator<Item = (&'static str, &Histogram)> {
+        STARTUP_PHASES.iter().copied().zip(self.0.iter())
+    }
 }
 
 impl ExecSpawner {
@@ -93,7 +151,13 @@ impl ExecSpawner {
             isolation,
             startup_timeout,
             counter: AtomicU64::new(0),
+            phases: StartupPhases::new(),
         }
+    }
+
+    /// Where startups spent their time.
+    pub fn startup_phases(&self) -> &StartupPhases {
+        &self.phases
     }
 
     /// The image workers of `endpoint` start from. With `fork`, and if the
@@ -137,7 +201,15 @@ impl ExecSpawner {
     }
 
     async fn spawn_exec(&self, endpoint: &str, image: &Manifest) -> Result<ExecWorker, SpawnError> {
+        let mut t = std::time::Instant::now();
+        let mut lap = |phases: &mut Vec<(&'static str, Duration)>, name| {
+            let now = std::time::Instant::now();
+            phases.push((name, now - t));
+            t = now;
+        };
+        let mut phases = Vec::new();
         let cleanup_dir = self.worker_dir(endpoint)?;
+        lap(&mut phases, "directory");
         let dir = cleanup_dir.path().to_path_buf();
         let err = |what: &str, e: &dyn std::fmt::Display| SpawnError(format!("{what}: {e}"));
 
@@ -159,12 +231,14 @@ impl ExecSpawner {
             .isolation
             .confine(&mut cmd, &Profile::Worker, std::slice::from_ref(&dir))
             .map_err(|e| err("cannot confine the worker", &e))?;
+        lap(&mut phases, "confine");
         let mut child = cmd.spawn().map_err(|e| {
             err(
                 &format!("cannot start {program}"),
                 &confinement.spawn_error(e),
             )
         })?;
+        lap(&mut phases, "exec");
         let stdin = child.stdin.take().expect("piped stdin");
         let stdout = child.stdout.take().expect("piped stdout");
         let worker = ExecWorker {
@@ -175,7 +249,12 @@ impl ExecSpawner {
             dir: cleanup_dir.disarm(),
             confinement: Some(confinement),
         };
-        self.make_ready(worker).await
+        let worker = self.make_ready(worker).await?;
+        lap(&mut phases, "ready");
+        for (p, d) in phases {
+            self.phases.observe(p, d);
+        }
+        Ok(worker)
     }
 
     async fn spawn_forked(
@@ -183,7 +262,9 @@ impl ExecSpawner {
         endpoint: &str,
         mother: &Mother,
     ) -> Result<ExecWorker, ForkFailure> {
+        let started = std::time::Instant::now();
         let cleanup_dir = self.worker_dir(endpoint)?;
+        let made_dir = std::time::Instant::now();
         let dir = cleanup_dir.path().to_path_buf();
         let (confinement, plan) = self
             .isolation
@@ -192,8 +273,9 @@ impl ExecSpawner {
         let io_err = |what: &str, e: std::io::Error| SpawnError(format!("{what}: {e}"));
         let (stdin_r, stdin_w) = pipe().map_err(|e| io_err("pipe", e))?;
         let (stdout_r, stdout_w) = pipe().map_err(|e| io_err("pipe", e))?;
-        let pid = mother
-            .fork(
+        let confined = std::time::Instant::now();
+        let (forked, timing) = mother
+            .fork_timed(
                 plan,
                 ChildStdio {
                     stdin: stdin_r,
@@ -202,13 +284,12 @@ impl ExecSpawner {
                 },
                 None,
             )
-            .await
-            .map_err(|e| match e {
-                ForkError::Down(_) => ForkFailure::Down,
-                refused @ ForkError::Refused(_) => {
-                    ForkFailure::Failed(SpawnError(refused.to_string()))
-                }
-            })?;
+            .await;
+        let answered = std::time::Instant::now();
+        let pid = forked.map_err(|e| match e {
+            ForkError::Down(_) => ForkFailure::Down,
+            refused @ ForkError::Refused(_) => ForkFailure::Failed(SpawnError(refused.to_string())),
+        })?;
         // Opened right away: from now on signals reach this process, even
         // after its pid is reused.
         let pidfd = pidfd_open(pid);
@@ -224,7 +305,27 @@ impl ExecSpawner {
             dir: cleanup_dir.disarm(),
             confinement: Some(confinement),
         };
-        Ok(self.make_ready(worker).await?)
+        let worker = self.make_ready(worker).await?;
+        let ready = std::time::Instant::now();
+        let p = &self.phases;
+        p.observe("directory", made_dir - started);
+        p.observe("confine", confined - made_dir);
+        p.observe("mother_queue", timing.queued);
+        let fork = (answered - confined).saturating_sub(timing.queued);
+        p.observe("fork", fork);
+        if let Some((cpu, wait)) = timing.mother {
+            p.observe("fork_mother_on_cpu", cpu);
+            p.observe("fork_mother_waiting_for_cpu", wait);
+        }
+        p.observe("ready", ready - answered);
+        if let Some((cpu, wait)) = schedstat(pid) {
+            // Its life began a little before the mother answered.
+            let life = ready - answered;
+            p.observe("on_cpu", cpu);
+            p.observe("waiting_for_cpu", wait);
+            p.observe("blocked", life.saturating_sub(cpu + wait));
+        }
+        Ok(worker)
     }
 
     /// Sends the per-process setup and waits for the startup nonce.
@@ -350,6 +451,10 @@ impl Spawner for ExecSpawner {
 
     fn image_memory(&self, image: &WorkerImage) -> u64 {
         image.mother.as_ref().map_or(0, |m| m.memory_bytes())
+    }
+
+    fn startup_phases(&self) -> Vec<(&'static str, &Histogram)> {
+        self.phases.iter().collect()
     }
 }
 
