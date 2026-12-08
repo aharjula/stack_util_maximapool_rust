@@ -43,6 +43,7 @@
 
 pub mod exec;
 pub mod fork;
+pub mod histogram;
 pub mod memory;
 pub mod pool;
 pub mod spawner;

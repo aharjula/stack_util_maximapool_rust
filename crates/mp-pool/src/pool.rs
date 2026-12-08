@@ -73,6 +73,7 @@
 //! paused clock and a fake spawner whose startups slow down when too many run
 //! at once.
 
+use crate::histogram::{Histogram, Unit};
 use crate::memory::MemoryProbe;
 use crate::spawner::{ExecRequest, ExecResult, Spawner, Worker};
 use serde::Serialize;
@@ -101,6 +102,9 @@ const AIMD_COOLDOWN: Duration = Duration::from_secs(10);
 const AIMD_GROWTH_AFTER: Duration = Duration::from_secs(60);
 const RECENT: Duration = Duration::from_secs(60);
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
+/// Startup histograms are kept per number of startups running at once, from
+/// 1 to this; the last also holds everything above.
+pub const STARTUP_CONCURRENCY_LABELS: u32 = 8;
 
 /// How the limit on parallel worker startups is found.
 #[derive(Debug, Clone)]
@@ -191,6 +195,12 @@ pub enum AcquireError {
 pub struct PoolStatus {
     /// How many workers may start at the same time.
     pub parallel_limit: u32,
+    /// What calibration found (or the saved result it started from); the
+    /// limit then adapts from it.
+    pub calibrated_limit: Option<u32>,
+    /// How often the adaptation cut the limit, and how often it raised it.
+    pub limit_cuts: u64,
+    pub limit_raises: u64,
     /// Whether that limit is being calibrated now.
     pub calibrating: bool,
     /// Workers starting now, over all endpoints.
@@ -278,6 +288,9 @@ struct Ep<S: Spawner> {
     first_samples: Vec<f64>,
     /// Consecutive startups slower than the baseline allows.
     slow_streak: u32,
+    /// Startup times by how many startups ran at once (index 0: alone),
+    /// kept across generations: they are cumulative metrics.
+    startups: Arc<Vec<Histogram>>,
     last_startup_at: Option<Instant>,
     memory_ewma: Option<f64>,
     /// The image's own memory (see [`Spawner::image_memory`]), as last sampled.
@@ -307,6 +320,11 @@ impl<S: Spawner> Ep<S> {
             baseline: None,
             first_samples: Vec::new(),
             slow_streak: 0,
+            startups: Arc::new(
+                (0..STARTUP_CONCURRENCY_LABELS)
+                    .map(|_| Histogram::new(Unit::StartupSeconds))
+                    .collect(),
+            ),
             last_startup_at: None,
             memory_ewma: None,
             image_memory: 0,
@@ -397,6 +415,9 @@ enum Calib {
 struct State<S: Spawner> {
     eps: BTreeMap<String, Ep<S>>,
     limit: u32,
+    calibrated: Option<u32>,
+    limit_cuts: u64,
+    limit_raises: u64,
     starting_total: u32,
     calib: Calib,
     last_change: Option<Instant>,
@@ -501,6 +522,7 @@ impl<S: Spawner> Pool<S> {
             Calibration::Fixed(l) => (l.max(1), Calib::Done),
             Calibration::Run { max } => (2, Calib::Pending { max: max.max(2) }),
         };
+        let calibrated = matches!(calib, Calib::Done).then_some(limit);
         let shared = Arc::new(Shared {
             spawner,
             memory,
@@ -508,6 +530,9 @@ impl<S: Spawner> Pool<S> {
             state: Mutex::new(State {
                 eps: BTreeMap::new(),
                 limit,
+                calibrated,
+                limit_cuts: 0,
+                limit_raises: 0,
                 starting_total: 0,
                 calib,
                 last_change: None,
@@ -674,12 +699,27 @@ impl<S: Spawner> Pool<S> {
         }
     }
 
+    /// Each endpoint's startup time histograms: index `i` holds the startups
+    /// that began with `i + 1` startups running at once (counting
+    /// themselves), the last one everything from
+    /// [`STARTUP_CONCURRENCY_LABELS`] up. Calibration startups are left out.
+    pub fn startup_histograms(&self) -> Vec<(String, Arc<Vec<Histogram>>)> {
+        let st = self.shared.state.lock().expect("pool lock");
+        st.eps
+            .iter()
+            .map(|(n, e)| (n.clone(), e.startups.clone()))
+            .collect()
+    }
+
     /// A snapshot of the pool for the status pages and metrics.
     pub fn status(&self) -> PoolStatus {
         let st = self.shared.state.lock().expect("pool lock");
         let default_mem = self.shared.settings().default_worker_memory;
         PoolStatus {
             parallel_limit: st.limit,
+            calibrated_limit: st.calibrated,
+            limit_cuts: st.limit_cuts,
+            limit_raises: st.limit_raises,
             calibrating: matches!(st.calib, Calib::Running { .. }),
             starting: st.starting_total,
             available_memory: st.available,
@@ -922,8 +962,17 @@ fn tick<S: Spawner>(shared: &Arc<Shared<S>>) -> bool {
         }
     }
     drop_workers(victims);
+    // Everything launched in this tick starts together.
+    let concurrent = shared.state.lock().expect("pool lock").starting_total;
     for (name, image, generation, calibrating) in launches {
-        launch(shared.clone(), name, image, generation, calibrating);
+        launch(
+            shared.clone(),
+            name,
+            image,
+            generation,
+            calibrating,
+            concurrent,
+        );
     }
     true
 }
@@ -1123,6 +1172,7 @@ fn calibrate<S: Spawner>(
 
 fn finish_calibration<S: Spawner>(st: &mut State<S>, set: &PoolSettings, limit: u32, why: &str) {
     st.limit = limit.max(1);
+    st.calibrated = Some(st.limit);
     st.calib = Calib::Done;
     tracing::info!("parallel startup limit calibrated to {} ({why})", st.limit);
     if let Some(f) = &set.calibration_file {
@@ -1165,6 +1215,7 @@ fn aimd<S: Spawner>(st: &mut State<S>, now: Instant) {
                 st.limit
             );
             st.limit = cut;
+            st.limit_cuts += 1;
         }
         // Further cuts need fresh evidence.
         for e in st.eps.values_mut() {
@@ -1176,6 +1227,7 @@ fn aimd<S: Spawner>(st: &mut State<S>, now: Instant) {
         let since = *st.good_since.get_or_insert(now);
         if now - since >= AIMD_GROWTH_AFTER && st.saturated_at.is_some_and(|t| now - t <= RECENT) {
             st.limit += 1;
+            st.limit_raises += 1;
             tracing::info!(
                 "startups at baseline; parallel startup limit raised to {}",
                 st.limit
@@ -1194,6 +1246,7 @@ fn launch<S: Spawner>(
     image: Arc<S::Image>,
     generation: u64,
     calibrating: bool,
+    concurrent: u32,
 ) {
     tokio::spawn(async move {
         let t0 = Instant::now();
@@ -1230,6 +1283,8 @@ fn launch<S: Spawner>(
                             // purpose; they would distort the statistics.
                             if !calibrating {
                                 ep.record_startup(secs, now);
+                                let i = concurrent.clamp(1, STARTUP_CONCURRENCY_LABELS) - 1;
+                                ep.startups[i as usize].observe(Duration::from_secs_f64(secs));
                             }
                             ep.failures = 0;
                             ep.retry_at = None;

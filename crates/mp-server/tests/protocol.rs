@@ -455,6 +455,11 @@ async fn pages_health_and_metrics() {
         "maximapool_request_size_bytes_bucket{endpoint=\"stack\",le=\"256\"} 2",
         "maximapool_response_size_bytes_count{endpoint=\"stack\"} 2",
         "maximapool_endpoint_ready{endpoint=\"stack\"} 1",
+        "maximapool_worker_startup_seconds_count{endpoint=\"stack\",parallel=\"1\"}",
+        "maximapool_parallel_startup_limit_changes_total{direction=\"down\"} 0",
+        "maximapool_parallel_startup_limit_calibrated 4",
+        "maximapool_cpus ",
+        "maximapool_load_average_1m ",
         "maximapool_isolation_layer{layer=\"seccomp\"} 1",
     ] {
         assert!(m.contains(line), "missing {line}\n{m}");
@@ -472,6 +477,16 @@ async fn pages_health_and_metrics() {
     assert_eq!(r["request_size"]["p50"], 256, "{r}");
     assert!(r["request_size"]["max"].as_f64().unwrap() > 40.0, "{r}");
     assert_eq!(r["response_size"]["unit"], "bytes", "{r}");
+    let su = &v["startups"];
+    assert!(
+        su["by_parallel_startups"]["1"]["count"].as_u64().unwrap() >= 1,
+        "{su}"
+    );
+    assert!(su.get("baseline_seconds").is_some(), "{su}");
+    let (_, _, body) = call(&s.router, get("/?format=json")).await;
+    let o: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(o["pool"]["parallel_startup_limit_calibrated"], 4, "{o}");
+    assert_eq!(o["pool"]["parallel_startup_limit_cuts"], 0, "{o}");
     let (_, _, html) = call(&s.router, get("/stack/")).await;
     assert!(String::from_utf8_lossy(&html).contains("response_size"));
     assert_eq!(call(&s.router, get("/healthz")).await.0, StatusCode::OK);

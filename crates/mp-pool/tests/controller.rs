@@ -351,12 +351,41 @@ async fn aimd_cuts_and_grows_the_parallel_limit() {
         lowest = lowest.min(p.status().parallel_limit);
     }
     assert!(lowest < 8, "limit was never cut");
+    assert!(p.status().limit_cuts >= 1);
+    assert_eq!(p.status().calibrated_limit, Some(8));
 
     // Back to normal: the limit grows again while it is the bottleneck.
     fake.set_slow(1.0);
     wait(150.0).await;
     let grown = p.status().parallel_limit;
     assert!(grown > lowest, "limit stayed at {grown}");
+    assert!(p.status().limit_raises >= 1);
+    p.shutdown();
+}
+
+#[tokio::test(start_paused = true)]
+async fn startup_times_are_kept_by_the_number_of_parallel_startups() {
+    // Two cores: startups beyond two at once take longer.
+    let fake = Fake::new(2, Duration::from_secs(1), 10 * MIB, 1 << 40);
+    let mut s = settings(Calibration::Fixed(4), 4, 10 * MIB);
+    s.ready_max_age = Duration::from_secs(5); // keep startups coming
+    let p = pool(&fake, s);
+    p.set_ready("e", "img".into(), None);
+    wait(60.0).await;
+    let hs = p.startup_histograms();
+    let (name, hs) = &hs[0];
+    assert_eq!(name, "e");
+    assert_eq!(hs.len(), mp_pool::pool::STARTUP_CONCURRENCY_LABELS as usize);
+    let counts: Vec<u64> = hs.iter().map(|h| h.count()).collect();
+    // The first batch of four started together.
+    assert!(counts[3] >= 4, "{counts:?}");
+    // Every finished startup is in exactly one histogram.
+    let st = p.status();
+    let finished = ep(&st, "e").spawned - u64::from(ep(&st, "e").starting);
+    assert_eq!(counts.iter().sum::<u64>(), finished, "{counts:?}");
+    // Four at once on two cores took twice the time of one alone.
+    let four = hs[3].summary();
+    assert!(four["max"].as_f64().unwrap() >= 1.9, "{four}");
     p.shutdown();
 }
 

@@ -15,14 +15,23 @@
 //! is read from [`mp_pool::Pool::status`] when the metrics are scraped, as
 //! are build information and the active isolation layers. Health checks are
 //! counted separately from requests.
+//!
+//! Worker startups are kept by the pool ([`mp_pool::Pool::startup_histograms`])
+//! and shown as `maximapool_worker_startup_seconds`, labelled with how many
+//! startups were running when each began (`parallel`, itself included, 8
+//! meaning 8 or more). Next to them: each endpoint's startup baseline, the
+//! calibrated parallel startup limit, how often its adaptation cut or raised
+//! the limit, the CPU count and the load average. Together they show whether
+//! startups are slower because many start at once or because the machine is
+//! busy with evaluations.
 //! Nothing here records inputs or outputs.
 
 use mp_pool::PoolStatus;
+pub use mp_pool::histogram::{Histogram, Unit};
 use std::collections::BTreeMap;
 use std::fmt::Write;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 /// How a request ended, as counted in `maximapool_requests_total`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -60,194 +69,6 @@ impl Outcome {
             Outcome::BadRequest => "bad_request",
             Outcome::Unauthorized => "unauthorized",
         }
-    }
-}
-
-/// Upper bounds of the time buckets, in microseconds (5 ms to 2 min).
-const TIME_BOUNDS_US: [u64; 14] = [
-    5_000,
-    10_000,
-    25_000,
-    50_000,
-    100_000,
-    250_000,
-    500_000,
-    1_000_000,
-    2_500_000,
-    5_000_000,
-    10_000_000,
-    30_000_000,
-    60_000_000,
-    120_000_000,
-];
-
-/// Upper bounds of the size buckets, in bytes (256 B to 32 MiB).
-const SIZE_BOUNDS: [u64; 17] = [
-    256,
-    1 << 10,
-    2 << 10,
-    4 << 10,
-    8 << 10,
-    16 << 10,
-    32 << 10,
-    64 << 10,
-    128 << 10,
-    256 << 10,
-    512 << 10,
-    1 << 20,
-    2 << 20,
-    4 << 20,
-    8 << 20,
-    16 << 20,
-    32 << 20,
-];
-
-/// What a [`Histogram`] measures.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Unit {
-    /// Durations, kept in microseconds and shown in seconds.
-    Seconds,
-    /// Sizes in bytes.
-    Bytes,
-}
-
-impl Unit {
-    fn bounds(self) -> &'static [u64] {
-        match self {
-            Unit::Seconds => &TIME_BOUNDS_US,
-            Unit::Bytes => &SIZE_BOUNDS,
-        }
-    }
-
-    /// From the kept value to the shown one.
-    fn show(self, v: u64) -> f64 {
-        match self {
-            Unit::Seconds => v as f64 / 1e6,
-            Unit::Bytes => v as f64,
-        }
-    }
-
-    /// A value for JSON: whole bytes, seconds to the microsecond.
-    fn json(self, v: f64) -> serde_json::Value {
-        match self {
-            Unit::Seconds => serde_json::json!((v * 1e6).round() / 1e6),
-            Unit::Bytes => serde_json::json!(v.round() as u64),
-        }
-    }
-
-    fn name(self) -> &'static str {
-        match self {
-            Unit::Seconds => "seconds",
-            Unit::Bytes => "bytes",
-        }
-    }
-}
-
-/// A Prometheus histogram with fixed buckets, plus the largest value seen.
-pub struct Histogram {
-    unit: Unit,
-    /// Non-cumulative: `counts[i]` holds the values in bucket `i`, the last
-    /// one those above every bound.
-    counts: Vec<AtomicU64>,
-    count: AtomicU64,
-    sum: AtomicU64,
-    max: AtomicU64,
-}
-
-impl Histogram {
-    pub fn new(unit: Unit) -> Self {
-        Histogram {
-            unit,
-            counts: (0..=unit.bounds().len())
-                .map(|_| AtomicU64::new(0))
-                .collect(),
-            count: AtomicU64::new(0),
-            sum: AtomicU64::new(0),
-            max: AtomicU64::new(0),
-        }
-    }
-
-    /// Records a duration (for a [`Unit::Seconds`] histogram).
-    pub fn observe(&self, d: Duration) {
-        self.observe_value(u64::try_from(d.as_micros()).unwrap_or(u64::MAX));
-    }
-
-    /// Records a value in the histogram's own unit (microseconds or bytes).
-    pub fn observe_value(&self, v: u64) {
-        let i = self.unit.bounds().partition_point(|b| *b < v);
-        self.counts[i].fetch_add(1, Ordering::Relaxed);
-        self.count.fetch_add(1, Ordering::Relaxed);
-        self.sum.fetch_add(v, Ordering::Relaxed);
-        self.max.fetch_max(v, Ordering::Relaxed);
-    }
-
-    fn render(&self, out: &mut String, name: &str, labels: &str) {
-        let mut cumulative = 0;
-        for (i, b) in self.unit.bounds().iter().enumerate() {
-            cumulative += self.counts[i].load(Ordering::Relaxed);
-            let _ = writeln!(
-                out,
-                "{name}_bucket{{{labels},le=\"{}\"}} {cumulative}",
-                self.unit.show(*b)
-            );
-        }
-        let count = self.count.load(Ordering::Relaxed);
-        let _ = writeln!(out, "{name}_bucket{{{labels},le=\"+Inf\"}} {count}");
-        let _ = writeln!(
-            out,
-            "{name}_sum{{{labels}}} {}",
-            self.unit.show(self.sum.load(Ordering::Relaxed))
-        );
-        let _ = writeln!(out, "{name}_count{{{labels}}} {count}");
-    }
-
-    /// For the status pages: count, mean, largest, the median and the 90th
-    /// and 99th percentiles (each the upper bound of the bucket it falls in,
-    /// `null` above the last bound), and the non-empty buckets, in the
-    /// histogram's unit.
-    pub fn summary(&self) -> serde_json::Value {
-        let unit = self.unit;
-        let bounds = unit.bounds();
-        let counts: Vec<u64> = self
-            .counts
-            .iter()
-            .map(|c| c.load(Ordering::Relaxed))
-            .collect();
-        let count: u64 = counts.iter().sum();
-        let percentile = |q: f64| -> Option<serde_json::Value> {
-            if count == 0 {
-                return None;
-            }
-            let rank = (q * count as f64).ceil().max(1.0) as u64;
-            let mut seen = 0;
-            for (i, c) in counts.iter().enumerate() {
-                seen += c;
-                if seen >= rank {
-                    return bounds.get(i).map(|b| unit.json(unit.show(*b)));
-                }
-            }
-            None
-        };
-        let buckets: Vec<serde_json::Value> = counts
-            .iter()
-            .enumerate()
-            .filter(|(_, c)| **c > 0)
-            .map(|(i, c)| match bounds.get(i) {
-                Some(b) => serde_json::json!({"up_to": unit.json(unit.show(*b)), "count": c}),
-                None => serde_json::json!({"up_to": null, "count": c}),
-            })
-            .collect();
-        let sum = self.sum.load(Ordering::Relaxed);
-        serde_json::json!({
-            "unit": unit.name(),
-            "count": count,
-            "mean": (count > 0).then(|| unit.json(unit.show(sum) / count as f64)),
-            "max": (count > 0).then(|| unit.json(unit.show(self.max.load(Ordering::Relaxed)))),
-            "p50": percentile(0.5),
-            "p90": percentile(0.9),
-            "p99": percentile(0.99),
-            "buckets": buckets,
-        })
     }
 }
 
@@ -325,7 +146,12 @@ impl Metrics {
     }
 
     /// Prometheus text format.
-    pub fn render(&self, pool: &PoolStatus, layers: &[(&'static str, bool)]) -> String {
+    pub fn render(
+        &self,
+        pool: &PoolStatus,
+        startups: &[(String, Arc<Vec<Histogram>>)],
+        layers: &[(&'static str, bool)],
+    ) -> String {
         let mut o = String::new();
         let eps: Vec<(String, Arc<EndpointMetrics>)> = self
             .endpoints
@@ -432,7 +258,7 @@ impl Metrics {
         }
 
         type Field = fn(&mp_pool::pool::EndpointStatus) -> f64;
-        let gauges: [(&str, &str, &str, Field); 11] = [
+        let gauges: [(&str, &str, &str, Field); 12] = [
             (
                 "maximapool_endpoint_ready",
                 "gauge",
@@ -485,6 +311,12 @@ impl Metrics {
                 |e| e.startup_seconds.unwrap_or(f64::NAN),
             ),
             (
+                "maximapool_startup_baseline_seconds",
+                "gauge",
+                "The startup time slowdowns are measured against (median of the first startups).",
+                |e| e.startup_baseline_seconds.unwrap_or(f64::NAN),
+            ),
+            (
                 "maximapool_worker_memory_bytes",
                 "gauge",
                 "Estimated memory (PSS) per worker.",
@@ -503,11 +335,69 @@ impl Metrics {
                 let _ = writeln!(o, "{name}{{endpoint=\"{}\"}} {}", esc(&e.name), num(f(e)));
             }
         }
+        header(
+            &mut o,
+            "maximapool_worker_startup_seconds",
+            "histogram",
+            "Worker startup times, by how many startups were running when it began \
+             (itself included; 8 means 8 or more). Calibration startups are left out.",
+        );
+        for (name, hs) in startups {
+            for (i, h) in hs.iter().enumerate() {
+                if h.count() == 0 {
+                    continue;
+                }
+                h.render(
+                    &mut o,
+                    "maximapool_worker_startup_seconds",
+                    &format!("endpoint=\"{}\",parallel=\"{}\"", esc(name), i + 1),
+                );
+            }
+        }
+        header(
+            &mut o,
+            "maximapool_parallel_startup_limit_changes_total",
+            "counter",
+            "Changes of the parallel startup limit by its adaptation.",
+        );
+        let _ = writeln!(
+            o,
+            "maximapool_parallel_startup_limit_changes_total{{direction=\"down\"}} {}",
+            pool.limit_cuts
+        );
+        let _ = writeln!(
+            o,
+            "maximapool_parallel_startup_limit_changes_total{{direction=\"up\"}} {}",
+            pool.limit_raises
+        );
+        let load = load_average();
         let globals = [
             (
                 "maximapool_parallel_startup_limit",
                 "Parallel worker startups allowed.",
                 f64::from(pool.parallel_limit),
+            ),
+            (
+                "maximapool_parallel_startup_limit_calibrated",
+                "The parallel startup limit calibration found; the limit adapts from it.",
+                pool.calibrated_limit.map(f64::from).unwrap_or(f64::NAN),
+            ),
+            (
+                "maximapool_load_average_1m",
+                "The system's load average over one minute.",
+                load.0,
+            ),
+            (
+                "maximapool_load_average_5m",
+                "The system's load average over five minutes.",
+                load.1,
+            ),
+            (
+                "maximapool_cpus",
+                "CPUs available to the server.",
+                std::thread::available_parallelism()
+                    .map(|n| n.get() as f64)
+                    .unwrap_or(f64::NAN),
             ),
             (
                 "maximapool_calibrating",
@@ -556,6 +446,15 @@ impl Metrics {
     }
 }
 
+/// The 1 and 5 minute load averages, NaN where `/proc/loadavg` cannot be read.
+fn load_average() -> (f64, f64) {
+    let text = std::fs::read_to_string("/proc/loadavg").unwrap_or_default();
+    let mut f = text
+        .split_whitespace()
+        .map(|v| v.parse::<f64>().unwrap_or(f64::NAN));
+    (f.next().unwrap_or(f64::NAN), f.next().unwrap_or(f64::NAN))
+}
+
 fn header(o: &mut String, name: &str, kind: &str, help: &str) {
     let _ = writeln!(o, "# HELP {name} {help}\n# TYPE {name} {kind}");
 }
@@ -572,53 +471,4 @@ fn esc(s: &str) -> String {
     s.replace('\\', "\\\\")
         .replace('"', "\\\"")
         .replace('\n', "\\n")
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn summaries_and_buckets() {
-        let h = Histogram::new(Unit::Bytes);
-        assert_eq!(h.summary()["count"], 0);
-        assert!(h.summary()["p50"].is_null());
-        // 90 small, 9 of 3 kB, one beyond every bound.
-        for _ in 0..90 {
-            h.observe_value(100);
-        }
-        for _ in 0..9 {
-            h.observe_value(3_000);
-        }
-        h.observe_value(100 << 20);
-        let s = h.summary();
-        assert_eq!(s["count"], 100);
-        assert_eq!(s["p50"], 256);
-        assert_eq!(s["p90"], 256);
-        assert_eq!(s["p99"], 4096);
-        assert_eq!(s["max"], 100u64 << 20);
-        assert_eq!(
-            s["mean"],
-            (90 * 100 + 9 * 3_000 + (100u64 << 20) + 50) / 100
-        );
-        assert_eq!(s["buckets"].as_array().unwrap().len(), 3);
-        assert!(s["buckets"][2]["up_to"].is_null());
-        // A value equal to a bound counts in that bucket.
-        let mut out = String::new();
-        h.render(&mut out, "x", "e=\"a\"");
-        assert!(out.contains("x_bucket{e=\"a\",le=\"256\"} 90"), "{out}");
-        assert!(out.contains("x_bucket{e=\"a\",le=\"4096\"} 99"), "{out}");
-        assert!(out.contains("x_bucket{e=\"a\",le=\"+Inf\"} 100"), "{out}");
-
-        let t = Histogram::new(Unit::Seconds);
-        t.observe(Duration::from_millis(5));
-        t.observe(Duration::from_millis(700));
-        let mut out = String::new();
-        t.render(&mut out, "t", "e=\"a\"");
-        assert!(out.contains("t_bucket{e=\"a\",le=\"0.005\"} 1"), "{out}");
-        assert!(out.contains("t_bucket{e=\"a\",le=\"1\"} 2"), "{out}");
-        assert!(out.contains("t_sum{e=\"a\"} 0.705"), "{out}");
-        assert_eq!(t.summary()["p50"], 0.005);
-        assert_eq!(t.summary()["p90"], 1.0);
-    }
 }
