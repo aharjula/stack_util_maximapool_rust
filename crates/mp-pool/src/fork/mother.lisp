@@ -278,14 +278,43 @@ had buffered must not reach the worker."
           *debug-io* (make-synonym-stream 'sb-sys:*tty*)
           *trace-output* (make-synonym-stream 'sb-sys:*stdout*))))
 
+(defun now-ns ()
+  "CLOCK_MONOTONIC in nanoseconds, the clock the server reads too."
+  (with-buffer (ts 16)
+    (libc "clock_gettime" sb-alien:int (sb-alien:int 1) (sb-sys:system-area-pointer ts))
+    (+ (* (sb-sys:sap-ref-64 ts 0) 1000000000) (sb-sys:sap-ref-64 ts 8))))
+
+(defvar *timings* '()
+  "A child's time per kind of step, in nanoseconds: (NAME . NS) pairs.")
+
+(defmacro timed (name &body body)
+  "Runs BODY, adding its time to NAME in *TIMINGS*."
+  (let ((t0 (gensym)) (cell (gensym)) (n (gensym)))
+    `(let ((,t0 (now-ns)) (,n ,name))
+       (multiple-value-prog1 (progn ,@body)
+         (let ((,cell (assoc ,n *timings*)))
+           (if ,cell
+               (incf (cdr ,cell) (- (now-ns) ,t0))
+               (push (cons ,n (- (now-ns) ,t0)) *timings*)))))))
+
+(defun report-timings (start)
+  "One line on stdout, before the worker's first answer, which the server
+reads for its startup metrics and otherwise discards."
+  (format t "~&maximapool-steps start=~d end=~d~:{ ~(~a~)=~d~}~%"
+          start (now-ns) (mapcar (lambda (c) (list (car c) (cdr c))) (reverse *timings*)))
+  (finish-output))
+
 (defun child (request fds)
   "Becomes the worker; returns only if every step succeeded."
-  (let ((report (aref fds 0)))
+  (let ((report (aref fds 0))
+        (start (now-ns)))
+    (setf *timings* '())
     (handler-case
         (progn
           (libc "close" sb-alien:int (sb-alien:int 3))
-          (sb-impl::finalizer-thread-stop)
-          (single-thread)
+          (timed :threads
+            (sb-impl::finalizer-thread-stop)
+            (single-thread))
           (sb-posix:setsid)
           (libc "dup2" sb-alien:int (sb-alien:int (aref fds (getf request :stdin)))
                 (sb-alien:int 0))
@@ -298,9 +327,9 @@ had buffered must not reach the worker."
           ;; The plan enters the working directory after dropping to the
           ;; worker's uid: the directory is private to that uid.
           (dolist (op (getf request :ops))
-            (run-op op fds))
+            (timed (second op) (run-op op fds)))
           ;; Nothing may have started a thread before the plan was done.
-          (single-thread))
+          (timed :threads (single-thread)))
       (error (e)
         (let ((errno (if (typep e 'step-failed) (failed-errno e) 0)))
           (write-octets report (coerce (list (min *step* 255) (min errno 255))
@@ -314,10 +343,11 @@ had buffered must not reach the worker."
     (let ((argv (getf request :exec)))
       (when argv
         (exec-program argv)))
-    (sb-impl::finalizer-thread-start)
+    (timed :restart-threads (sb-impl::finalizer-thread-start))
     (setf *default-pathname-defaults*
           (pathname (concatenate 'string (string-right-trim "/" (getf request :cwd)) "/")))
-    (use-standard-streams)))
+    (use-standard-streams)
+    (report-timings start)))
 
 (defun exec-program (argv)
   "Replaces the child with ARGV; exits if that fails."

@@ -105,7 +105,14 @@ pub struct StartupPhases(Vec<Histogram>);
 ///   answered (forked workers only, from `/proc/<pid>/schedstat`): running,
 ///   runnable but waiting for a CPU, and neither (waiting for its input,
 ///   for the disk, or in a page fault).
-pub const STARTUP_PHASES: [&str; 11] = [
+/// - `child_threads`, `child_join_cgroup`, `child_unshare`,
+///   `child_pid_namespace`, `child_mounts`, `child_other`: a forked child's
+///   own sandbox steps, as it timed them (`child_threads` is stopping the
+///   finalizer thread and waiting to be single-threaded; `child_mounts`
+///   includes the mount attributes and the directory change);
+/// - `child_to_ready`: from the child's last step to its ready answer:
+///   Maxima reading and running the setup.
+pub const STARTUP_PHASES: [&str; 18] = [
     "directory",
     "confine",
     "mother_queue",
@@ -117,6 +124,13 @@ pub const STARTUP_PHASES: [&str; 11] = [
     "on_cpu",
     "waiting_for_cpu",
     "blocked",
+    "child_threads",
+    "child_join_cgroup",
+    "child_unshare",
+    "child_pid_namespace",
+    "child_mounts",
+    "child_other",
+    "child_to_ready",
 ];
 
 impl StartupPhases {
@@ -328,6 +342,38 @@ impl ExecSpawner {
         Ok(worker)
     }
 
+    /// Records the step times a forked child reported (see
+    /// [`child_steps`]).
+    fn record_child_steps(&self, steps: &[(String, u64)]) {
+        let mut sums = std::collections::BTreeMap::<&'static str, u64>::new();
+        let mut end = None;
+        for (name, ns) in steps {
+            let phase = match name.as_str() {
+                "start" => continue,
+                "end" => {
+                    end = Some(*ns);
+                    continue;
+                }
+                "threads" => "child_threads",
+                "join-cgroup" => "child_join_cgroup",
+                "unshare" => "child_unshare",
+                "fork-pid-namespace" => "child_pid_namespace",
+                "mount" | "setattr" | "chdir" => "child_mounts",
+                _ => "child_other",
+            };
+            *sums.entry(phase).or_default() += ns;
+        }
+        for (phase, ns) in sums {
+            self.phases.observe(phase, Duration::from_nanos(ns));
+        }
+        if let (Some(end), Some(now)) = (end, monotonic_ns()) {
+            self.phases.observe(
+                "child_to_ready",
+                Duration::from_nanos(now.saturating_sub(end)),
+            );
+        }
+    }
+
     /// Sends the per-process setup and waits for the startup nonce.
     async fn make_ready(&self, mut worker: ExecWorker) -> Result<ExecWorker, SpawnError> {
         let work = worker.dir.join("work");
@@ -349,6 +395,9 @@ impl ExecSpawner {
         let confinement = worker.confinement.as_ref().expect("confined");
         match tokio::time::timeout(self.startup_timeout, ready).await {
             Ok(Ok(Found::Marker(after))) => {
+                if let Some(steps) = child_steps(&out) {
+                    self.record_child_steps(&steps);
+                }
                 worker.pending = after;
                 Ok(worker)
             }
@@ -369,6 +418,37 @@ impl ExecSpawner {
             }
         }
     }
+}
+
+/// The `maximapool-steps start=NS end=NS name=NS ...` line a forked child
+/// prints before its ready answer: CLOCK_MONOTONIC at its start and end,
+/// and the nanoseconds it spent per kind of step.
+fn child_steps(out: &[u8]) -> Option<Vec<(String, u64)>> {
+    const TAG: &[u8] = b"maximapool-steps ";
+    let at = out.windows(TAG.len()).position(|w| w == TAG)?;
+    let line = &out[at + TAG.len()..];
+    let line = &line[..line.iter().position(|&b| b == b'\n')?];
+    std::str::from_utf8(line)
+        .ok()?
+        .split_whitespace()
+        .map(|kv| {
+            let (k, v) = kv.split_once('=')?;
+            Some((k.to_string(), v.parse().ok()?))
+        })
+        .collect()
+}
+
+/// CLOCK_MONOTONIC in nanoseconds, the clock a forked child reports in.
+fn monotonic_ns() -> Option<u64> {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: clock_gettime writes into the timespec it is given.
+    if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) } != 0 {
+        return None;
+    }
+    Some(u64::try_from(ts.tv_sec).ok()? * 1_000_000_000 + u64::try_from(ts.tv_nsec).ok()?)
 }
 
 /// What workers of one endpoint start from.

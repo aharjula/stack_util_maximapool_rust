@@ -267,6 +267,8 @@ fn serves_stack_requests() {
         "on_cpu",
         "waiting_for_cpu",
         "blocked",
+        "child_threads",
+        "child_to_ready",
     ] {
         assert_eq!(
             m.contains(&format!(
