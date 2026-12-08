@@ -166,6 +166,13 @@ pub struct ForkPlan {
     pub env: Vec<(String, String)>,
     /// Working directory to start in.
     pub cwd: PathBuf,
+    /// Index in `fds` of the worker cgroup's directory, if there is one.
+    /// The fork spawner's mother clones the child straight into it
+    /// (`clone3` with `CLONE_INTO_CGROUP`) where it can; the child then
+    /// skips joining the cgroup. Moving a running process into a cgroup
+    /// waits for an RCU grace period, which takes tens of milliseconds on a
+    /// busy machine and also holds back every fork meanwhile.
+    pub cgroup_dir: Option<usize>,
 }
 
 /// A confined process tree. Dropping it kills whatever is left, removes its
@@ -278,6 +285,7 @@ impl Isolation for NoIsolation {
                 fds: vec![pipe.write],
                 env: home_env(writable),
                 cwd: cwd.to_path_buf(),
+                cgroup_dir: None,
             },
         ))
     }
@@ -636,11 +644,18 @@ impl Isolation for Sandbox {
         let cgroup_fd = plan.cgroup_procs_fd;
         let rendered = ops.to_lisp(|fd| (Some(fd) == cgroup_fd).then_some(1))?;
         let mut fds = vec![report];
+        let mut cgroup_dir = None;
         if let Some(fd) = cgroup_fd {
             // SAFETY: the descriptor belongs to the lease's cgroup and is
             // open; the duplicate is owned by the plan.
             let dup = unsafe { std::os::fd::BorrowedFd::borrow_raw(fd) }.try_clone_to_owned()?;
             fds.push(dup);
+            if let Some(cg) = &lease.cgroup {
+                // Index 2: the directory, for CLONE_INTO_CGROUP.
+                let dir = std::fs::File::open(cg.path())?;
+                cgroup_dir = Some(fds.len());
+                fds.push(dir.into());
+            }
         }
         let env = home_env(&lease.writable);
         Ok((
@@ -650,6 +665,7 @@ impl Isolation for Sandbox {
                 fds,
                 env,
                 cwd,
+                cgroup_dir,
             },
         ))
     }

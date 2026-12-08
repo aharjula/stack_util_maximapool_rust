@@ -9,12 +9,27 @@
 ;;; requests on the socket. Each request is one message: an s-expression
 ;;;
 ;;;   (:spawn :ops OPS :env (("NAME" . "VALUE") ...) :cwd "DIR"
-;;;           :stdin I :stdout J [:stderr K] [:exec ("PROGRAM" "ARG" ...)])
+;;;           :stdin I :stdout J [:stderr K] [:cgroup C] [:exec ("PROGRAM" "ARG" ...)])
 ;;;
 ;;; with descriptors attached (SCM_RIGHTS). Index 0 is the report pipe;
 ;;; :stdin, :stdout and :stderr name the child's standard streams (without
 ;;; :stderr, it shares standard output). The mother forks and replies
 ;;; (:forked PID) or (:error "MESSAGE").
+;;;
+;;; :cgroup names the worker cgroup's directory. The mother then creates the
+;;; child in it with clone3(CLONE_INTO_CGROUP), and the child skips the
+;;; plan's step that joins the cgroup: moving a running process into a
+;;; cgroup waits for an RCU grace period, tens of milliseconds on a busy
+;;; machine, and holds back every fork meanwhile. A raw clone3 bypasses
+;;; glibc's fork, which records the child's thread id in its thread
+;;; structure; without that, signalling the main thread from another one
+;;; (as SBCL's GC does) fails. So the clone asks the kernel to write the id
+;;; there (CLONE_CHILD_SETTID), as glibc's fork does. The offset of that
+;;; field is glibc's own, so the mother finds it at startup in its main
+;;; thread and checks it against the finalizer thread; if that, or anything
+;;; else the clone needs, is not there, or clone3 fails once, it forks as
+;;; before and the child joins the cgroup itself. The first reply says which
+;;; it is; a (:forked PID "NOTE") reports a change.
 ;;;
 ;;; The child closes the socket, takes the descriptors as its standard
 ;;; streams and runs OPS, the sandbox plan that the server computed: one
@@ -304,8 +319,9 @@ reads for its startup metrics and otherwise discards."
           start (now-ns) (mapcar (lambda (c) (list (car c) (cdr c))) (reverse *timings*)))
   (finish-output))
 
-(defun child (request fds)
-  "Becomes the worker; returns only if every step succeeded."
+(defun child (request fds in-cgroup)
+  "Becomes the worker; returns only if every step succeeded. IN-CGROUP: it
+was created in its cgroup, so it skips joining it."
   (let ((report (aref fds 0))
         (start (now-ns)))
     (setf *timings* '())
@@ -313,7 +329,10 @@ reads for its startup metrics and otherwise discards."
         (progn
           (libc "close" sb-alien:int (sb-alien:int 3))
           (timed :threads
-            (sb-impl::finalizer-thread-stop)
+            ;; A child cloned into its cgroup has no finalizer thread to
+            ;; stop (and stopping none fails).
+            (unless in-cgroup
+              (sb-impl::finalizer-thread-stop))
             (single-thread))
           (sb-posix:setsid)
           (libc "dup2" sb-alien:int (sb-alien:int (aref fds (getf request :stdin)))
@@ -327,7 +346,8 @@ reads for its startup metrics and otherwise discards."
           ;; The plan enters the working directory after dropping to the
           ;; worker's uid: the directory is private to that uid.
           (dolist (op (getf request :ops))
-            (timed (second op) (run-op op fds)))
+            (unless (and in-cgroup (eq (second op) :join-cgroup))
+              (timed (second op) (run-op op fds))))
           ;; Nothing may have started a thread before the plan was done.
           (timed :threads (single-thread)))
       (error (e)
@@ -450,7 +470,105 @@ or NIL when the server has closed the socket."
         (*package* (find-package :maximapool-mother)))
     (read-from-string text)))
 
-(defun run (socket &key (close-range 436) (mount-setattr 442) (capabilities 0))
+(defvar *sys-clone3* nil "clone3's system call number, if it may be used.")
+(defvar *tid-offset* nil
+  "Where glibc keeps a thread's kernel id in its thread structure, as found
+by FIND-TID-OFFSET; NIL if workers are not cloned into their cgroups.")
+(defvar *clone3-note* nil "A note for the next reply.")
+
+(defun pthread-self ()
+  (libc "pthread_self" sb-alien:unsigned-long))
+
+(defun tid-offsets (pthread tid)
+  "Offsets in the first 1536 bytes of glibc's thread structure PTHREAD that
+hold TID."
+  (loop for off from 0 below 1536 by 4
+        when (= tid (sb-sys:sap-ref-32 (sb-sys:int-sap pthread) off))
+          collect off))
+
+(defun after-fork-address ()
+  (sb-sys:find-foreign-symbol-address "sb_posix_after_fork"))
+
+(defun find-tid-offset ()
+  "The offset of the thread id in glibc's thread structure: the one place
+that holds it in both the main thread and the finalizer thread. Returns NIL
+and a reason if there is no single such place, or this SBCL lacks what
+CLONE-INTO-CGROUP calls."
+  (unless (and (fboundp 'sb-thread::%dispose-thread-structs)
+               (fboundp 'sb-thread::avl-count)
+               (boundp 'sb-thread::*all-threads*)
+               (fboundp 'sb-thread::thread-os-thread)
+               (fboundp 'sb-thread::thread-os-tid)
+               (boundp 'sb-impl::*finalizer-thread*)
+               (after-fork-address))
+    (return-from find-tid-offset (values nil "this SBCL lacks what the clone needs")))
+  (let ((thread nil))
+    ;; The finalizer thread may take a moment to start.
+    (loop repeat 1000
+          do (setf thread sb-impl::*finalizer-thread*)
+          until (and (typep thread 'sb-thread:thread)
+                     (plusp (or (sb-thread::thread-os-tid thread) 0)))
+          do (sleep 0.001))
+    (unless (and (typep thread 'sb-thread:thread)
+                 (plusp (or (sb-thread::thread-os-tid thread) 0)))
+      (return-from find-tid-offset (values nil "no finalizer thread to check the thread id offset with")))
+    (let ((both (intersection (tid-offsets (pthread-self) (sb-posix:getpid))
+                              (tid-offsets (sb-thread::thread-os-thread thread)
+                                           (sb-thread::thread-os-tid thread)))))
+      (if (= 1 (length both))
+          (first both)
+          (values nil (format nil "glibc's thread id offset is not clear (candidates ~a)" both))))))
+
+(defun clone-into-cgroup (dirfd)
+  "SB-POSIX:FORK, but with clone3(CLONE_INTO_CGROUP): the child starts in
+the cgroup DIRFD. Returns the pid (0 in the child), or NIL and the errno if
+clone3 failed. SB-POSIX:FORK also holds SBCL's thread creation lock; here
+nothing else creates threads."
+  (when (progn
+          (sb-impl::finalizer-thread-stop)
+          ;; As SB-POSIX:FORK: dead threads must not be left to the child.
+          (sb-thread::%dispose-thread-structs)
+          (> (sb-thread::avl-count sb-thread::*all-threads*) 1))
+    (sb-impl::finalizer-thread-start)
+    (error "Cannot fork with multiple threads running."))
+  (sb-sys:without-interrupts
+    (multiple-value-bind (pid errno)
+        (with-buffer (args 88)                          ; struct clone_args
+          (setf (sb-sys:sap-ref-64 args 0) (logior #x200000000 ; CLONE_INTO_CGROUP
+                                                   #x01000000) ; CLONE_CHILD_SETTID
+                (sb-sys:sap-ref-64 args 16) (+ (pthread-self) *tid-offset*) ; child_tid
+                (sb-sys:sap-ref-64 args 32) 17          ; exit_signal: SIGCHLD
+                (sb-sys:sap-ref-64 args 80) dirfd)      ; cgroup
+          (let ((pid (libc "syscall" sb-alien:long (sb-alien:long *sys-clone3*)
+                           (sb-alien:unsigned-long (sb-sys:sap-int args))
+                           (sb-alien:unsigned-long 88))))
+            (values pid (sb-alien:get-errno))))
+      (cond ((zerop pid)
+             ;; Unlike SB-POSIX:FORK, the child does not start a finalizer
+             ;; thread only to stop it again before its plan.
+             (sb-alien:alien-funcall
+              (sb-alien:sap-alien (sb-sys:int-sap (after-fork-address)) (function sb-alien:void)))
+             0)
+            (t
+             (sb-impl::finalizer-thread-start)
+             (if (minusp pid) (values nil errno) pid))))))
+
+(defun spawn (request fds)
+  "Forks for REQUEST. Returns the pid (0 in the child) and whether the
+child was created in its cgroup."
+  (let ((cgroup (getf request :cgroup)))
+    (when (and cgroup *tid-offset*)
+      (multiple-value-bind (pid errno) (clone-into-cgroup (aref fds cgroup))
+        (when pid
+          (return-from spawn (values pid t)))
+        ;; Whatever the reason, it would be the same next time.
+        (setf *tid-offset* nil
+              *clone3-note* (format nil "clone3 into the worker cgroup failed (~a); ~
+                                         workers join their cgroups after the fork from now on"
+                                    (sb-int:strerror errno)))))
+    (values (sb-posix:fork) nil)))
+
+(defun run (socket &key (close-range 436) (mount-setattr 442) clone3 (capabilities 0))
   "Serves fork requests on SOCKET. Returns only in a child, which then goes
 on as a worker."
   (setf *sys-close-range* close-range
@@ -470,7 +588,15 @@ on as a worker."
   ;; fresh pages; a small nursery keeps reusing the same few.
   (setf *worker-gc-bytes* (sb-ext:bytes-consed-between-gcs)
         (sb-ext:bytes-consed-between-gcs) (* 2 1024 1024))
-  (reply socket (list :ready (sb-posix:getpid)))
+  (setf *sys-clone3* clone3)
+  (let ((how (if clone3
+                 (multiple-value-bind (offset why) (find-tid-offset)
+                   (setf *tid-offset* offset)
+                   (if offset
+                       "workers are cloned straight into their cgroups"
+                       (format nil "workers join their cgroups after the fork: ~a" why)))
+                 "workers join their cgroups after the fork: no clone3")))
+    (reply socket (list :ready (sb-posix:getpid) how)))
   (loop
     (reap)
     (when (readable-p socket 200)
@@ -485,10 +611,13 @@ on as a worker."
                   (unless (and (consp request) (eq (first request) :spawn)
                                (plusp (length fds)))
                     (error "malformed request"))
-                  (let ((pid (sb-posix:fork)))
+                  (multiple-value-bind (pid in-cgroup) (spawn (rest request) fds)
                     (cond ((zerop pid)
-                           (child (rest request) fds)
+                           (child (rest request) fds in-cgroup)
                            (return-from run nil))
+                          (*clone3-note*
+                           (reply socket (list :forked pid *clone3-note*))
+                           (setf *clone3-note* nil))
                           (t
                            (reply socket (list :forked pid))))))
               (error (e)

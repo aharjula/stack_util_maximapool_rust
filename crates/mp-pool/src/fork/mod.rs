@@ -269,7 +269,12 @@ impl Mother {
         drop(stdio);
         let failure = match answer {
             Ok(Ok(reply)) => match parse_reply(&reply) {
-                Reply::Forked(pid) => return Ok(pid),
+                Reply::Forked(pid, note) => {
+                    if let Some(note) = note {
+                        tracing::warn!("endpoint {}: fork spawner: {note}", self.endpoint);
+                    }
+                    return Ok(pid);
+                }
                 Reply::Error(e) => return Err(ForkError::Refused(e)),
                 Reply::Other(r) => format!("unexpected answer {r:?}"),
             },
@@ -418,10 +423,11 @@ impl Mother {
 
         let mut stdin = process.stdin.take().expect("piped stdin");
         let load = format!(
-            ":lisp (load {})\n:lisp (maximapool-mother:run 3 :close-range {} :mount-setattr {} :capabilities {})\n",
+            ":lisp (load {})\n:lisp (maximapool-mother:run 3 :close-range {} :mount-setattr {} :clone3 {} :capabilities {})\n",
             maxima_string(fasl),
             libc::SYS_close_range,
             libc::SYS_mount_setattr,
+            libc::SYS_clone3,
             MOTHER_CAPABILITIES,
         );
         stdin
@@ -438,7 +444,16 @@ impl Mother {
             .map_err(|_| format!("not ready within {START_TIMEOUT:?}"))?
             .map_err(|e| format!("it exited while loading ({e}); see the debug log"))?;
         match parse_reply(&ready) {
-            Reply::Other(r) if r.to_ascii_uppercase().starts_with("(:READY") => {}
+            Reply::Other(r) if r.to_ascii_uppercase().starts_with("(:READY") => {
+                // (:READY PID "how workers reach their cgroups")
+                if let Some(at) = r.find('"') {
+                    tracing::info!(
+                        "endpoint {}: fork spawner: {}",
+                        self.endpoint,
+                        unquote(r[at..].trim_end_matches(')').trim())
+                    );
+                }
+            }
             other => return Err(format!("unexpected first message {other:?}")),
         }
         Ok(Running {
@@ -497,6 +512,9 @@ fn request_text(
     if stderr {
         text.push_str(&format!(" :stderr {}", first_stdio + 2));
     }
+    if let Some(i) = plan.cgroup_dir {
+        text.push_str(&format!(" :cgroup {i}"));
+    }
     if let Some(argv) = exec {
         let argv: Vec<String> = argv.iter().map(|a| lisp_str(a)).collect();
         text.push_str(&format!(" :exec ({})", argv.join(" ")));
@@ -507,7 +525,8 @@ fn request_text(
 
 #[derive(Debug, PartialEq, Eq)]
 enum Reply {
-    Forked(u32),
+    /// The pid, and a note the mother adds when it changes how it forks.
+    Forked(u32, Option<String>),
     Error(String),
     Other(String),
 }
@@ -515,20 +534,30 @@ enum Reply {
 fn parse_reply(text: &str) -> Reply {
     let t = text.trim();
     let upper = t.to_ascii_uppercase();
-    if let Some(rest) = upper.strip_prefix("(:FORKED ") {
-        if let Ok(pid) = rest.trim_end_matches(')').trim().parse() {
-            return Reply::Forked(pid);
+    if upper.starts_with("(:FORKED ") {
+        let rest = t["(:FORKED ".len()..].trim_end_matches(')').trim();
+        let (pid, note) = match rest.split_once(char::is_whitespace) {
+            Some((pid, note)) => (pid, Some(unquote(note.trim()))),
+            None => (rest, None),
+        };
+        if let Ok(pid) = pid.parse() {
+            return Reply::Forked(pid, note);
         }
     }
     if upper.starts_with("(:ERROR ") {
         let msg = t["(:ERROR ".len()..].trim_end_matches(')').trim();
-        let msg = msg
-            .strip_prefix('"')
-            .and_then(|m| m.strip_suffix('"'))
-            .unwrap_or(msg);
-        return Reply::Error(msg.replace("\\\"", "\"").replace("\\\\", "\\"));
+        return Reply::Error(unquote(msg));
     }
     Reply::Other(t.to_string())
+}
+
+/// A Lisp string's text (or the text itself if it is not quoted).
+fn unquote(s: &str) -> String {
+    let s = s
+        .strip_prefix('"')
+        .and_then(|m| m.strip_suffix('"'))
+        .unwrap_or(s);
+    s.replace("\\\"", "\"").replace("\\\\", "\\")
 }
 
 fn seqpacket_pair() -> std::io::Result<(OwnedFd, OwnedFd)> {
@@ -627,8 +656,12 @@ mod tests {
 
     #[test]
     fn replies_are_parsed() {
-        assert_eq!(parse_reply("(:FORKED 1234)"), Reply::Forked(1234));
-        assert_eq!(parse_reply("(:forked 5)\n"), Reply::Forked(5));
+        assert_eq!(parse_reply("(:FORKED 1234)"), Reply::Forked(1234, None));
+        assert_eq!(parse_reply("(:forked 5)\n"), Reply::Forked(5, None));
+        assert_eq!(
+            parse_reply("(:FORKED 6 \"clone3: \\\"x\\\"\")"),
+            Reply::Forked(6, Some("clone3: \"x\"".into()))
+        );
         assert_eq!(
             parse_reply(r#"(:ERROR "no \"such\" thing")"#),
             Reply::Error(r#"no "such" thing"#.into())
@@ -644,6 +677,7 @@ mod tests {
             fds: vec![a, b],
             env: vec![("HOME".into(), "/w \"x\"".into())],
             cwd: "/w".into(),
+            cgroup_dir: None,
         };
         let text = request_text(&plan, plan.fds.len(), false, None).unwrap();
         assert_eq!(
