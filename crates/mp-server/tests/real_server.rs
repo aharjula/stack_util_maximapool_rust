@@ -7,7 +7,7 @@
 //! `MP_TEST_MAXIMA` selects the binary (default: `maxima` from PATH) and
 //! `MP_TEST_STACK` the STACK source tree (default: ../moodle-qtype_stack).
 //! `MP_TEST_LISP` pins the endpoint's Lisp and `MP_TEST_SPAWNER` sets its
-//! spawner ("exec" by default, or "fork").
+//! spawner ("fork", the default, or "exec").
 //! Isolation is switched off, so it runs as any user.
 
 use std::io::{Read, Write};
@@ -170,7 +170,9 @@ fn start() -> Running {
         .unwrap();
     let server = Server(child);
     let t0 = Instant::now();
-    while TcpStream::connect(addr).is_err() {
+    // A connect to a free port in the ephemeral range can connect the
+    // socket to itself; that is not the server.
+    while !TcpStream::connect(addr).is_ok_and(|s| s.local_addr().ok() != Some(addr)) {
         assert!(
             t0.elapsed() < Duration::from_secs(10),
             "the port did not open"
@@ -286,7 +288,9 @@ fn reloads() {
     let (ok, out) = reload(config, &[]);
     assert!(ok && out.contains("/stack/: unchanged"), "{out}");
 
-    std::fs::write(ep.join("endpoint.toml"), "floor = 3\n").unwrap();
+    // Added to the file, which may name the spawner under test.
+    let toml = std::fs::read_to_string(ep.join("endpoint.toml")).unwrap();
+    std::fs::write(ep.join("endpoint.toml"), format!("{toml}floor = 3\n")).unwrap();
     let (ok, out) = reload(config, &["stack"]);
     assert!(ok && out.contains("/stack/: settings-updated"), "{out}");
 
