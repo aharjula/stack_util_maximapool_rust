@@ -334,7 +334,9 @@ async fn memory_pressure_evicts_lowest_rate_first() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn aimd_cuts_and_grows_the_parallel_limit() {
+async fn the_calibrated_limit_stays_when_startups_slow_down() {
+    // Startups in service vary with everything else the machine does, far
+    // more than with how many start at once: the limit must not react.
     let fake = Fake::new(100, Duration::from_secs(1), 10 * MIB, 1 << 40);
     let mut s = settings(Calibration::Fixed(8), 6, 10 * MIB);
     s.ready_max_age = Duration::from_secs(4); // keep startups coming
@@ -342,68 +344,14 @@ async fn aimd_cuts_and_grows_the_parallel_limit() {
     p.set_ready("e", "img".into(), None);
     wait(20.0).await;
     assert_eq!(p.status().parallel_limit, 8);
-    assert!(ep(&p.status(), "e").startup_baseline_seconds.is_some());
-
-    fake.set_slow(2.0);
-    let mut lowest = 8;
-    for _ in 0..8 {
-        wait(10.0).await;
-        lowest = lowest.min(p.status().parallel_limit);
-    }
-    assert!(lowest < 8, "limit was never cut");
-    assert!(p.status().limit_cuts >= 1);
     assert_eq!(p.status().calibrated_limit, Some(8));
-
-    // Back to normal: the limit grows again while it is the bottleneck.
-    fake.set_slow(1.0);
-    wait(150.0).await;
-    let grown = p.status().parallel_limit;
-    assert!(grown > lowest, "limit stayed at {grown}");
-    assert!(p.status().limit_raises >= 1);
-    p.shutdown();
-}
-
-#[tokio::test(start_paused = true)]
-async fn startup_times_are_kept_by_the_number_of_parallel_startups() {
-    // Two cores: startups beyond two at once take longer.
-    let fake = Fake::new(2, Duration::from_secs(1), 10 * MIB, 1 << 40);
-    let mut s = settings(Calibration::Fixed(4), 4, 10 * MIB);
-    s.ready_max_age = Duration::from_secs(5); // keep startups coming
-    let p = pool(&fake, s);
-    p.set_ready("e", "img".into(), None);
-    wait(60.0).await;
-    let hs = p.startup_histograms();
-    let (name, hs) = &hs[0];
-    assert_eq!(name, "e");
-    assert_eq!(hs.len(), mp_pool::pool::STARTUP_CONCURRENCY_LABELS as usize);
-    let counts: Vec<u64> = hs.iter().map(|h| h.count()).collect();
-    // The first batch of four started together.
-    assert!(counts[3] >= 4, "{counts:?}");
-    // Every finished startup is in exactly one histogram.
-    let st = p.status();
-    let finished = ep(&st, "e").spawned - u64::from(ep(&st, "e").starting);
-    assert_eq!(counts.iter().sum::<u64>(), finished, "{counts:?}");
-    // Four at once on two cores took twice the time of one alone.
-    let four = hs[3].summary();
-    assert!(four["max"].as_f64().unwrap() >= 1.9, "{four}");
-    p.shutdown();
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_single_slow_startup_does_not_cut_the_limit() {
-    let fake = Fake::new(100, Duration::from_secs(1), 10 * MIB, 1 << 40);
-    let mut s = settings(Calibration::Fixed(8), 6, 10 * MIB);
-    s.ready_max_age = Duration::from_secs(4);
-    let p = pool(&fake, s);
-    p.set_ready("e", "img".into(), None);
-    wait(20.0).await;
-    assert_eq!(p.status().parallel_limit, 8);
-    // Two outliers: enough to lift the EWMA well over +15 %, not sustained.
-    *fake.0.spikes.lock().unwrap() = 2;
+    fake.set_slow(3.0);
+    *fake.0.spikes.lock().unwrap() = 20;
     for _ in 0..12 {
-        wait(5.0).await;
-        assert_eq!(p.status().parallel_limit, 8, "cut on an outlier");
+        wait(10.0).await;
+        assert_eq!(p.status().parallel_limit, 8);
     }
+    assert!(ep(&p.status(), "e").startup_seconds.unwrap() > 2.0);
     p.shutdown();
 }
 

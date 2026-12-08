@@ -432,9 +432,16 @@ No manual pool-size tuning.
   first N+2 that is ≥15% slower than N, which gives limit N. The pools fill
   normally meanwhile. The result is persisted in the state dir as a starting
   point for the next boot.
-- **Runtime adaptation (AIMD):** if the EWMA of startup time is more than 15%
-  above the baseline, cut the limit by about 25%. If it stays near the baseline
-  for about 60 s, raise it by 1.
+- **No runtime adaptation (changed 2026-12-08):** the calibrated limit stays
+  fixed. The first design cut the limit when startups ran more than 15 % above a
+  baseline (the median of the first five startups) and raised it when they stayed
+  near it. Measured on a 6-core pool, `maximapool_worker_startup_seconds` showed
+  single forked startups ranging from 23 ms (p25) to 283 ms (p90), and two at
+  once no slower than one (median 60 ms for both). With a baseline near 25 ms,
+  two thirds of startups counted as slow on their own, so the limit was cut
+  every 10 s down to 1 and requests queued; growth needed startups near the
+  baseline for a minute, which never happened. Calibration, which compares batch
+  sizes under the same conditions, stays.
 
 Implementation details (M4, `mp-pool`):
 
@@ -464,19 +471,12 @@ Implementation details (M4, `mp-pool`):
   competes for the CPU; pools fill normally meanwhile. Each batch size is measured 3 times, and the median is taken
   over all samples. A step counts as a slowdown only if it is ≥15% slower **and**
   at least 5 ms slower. With images that start in about 25 ms, single batches
-  differed by more than 15% from jitter alone. The same 5 ms allowance applies
-  to the AIMD cut. Batch timings are not used for the startup statistics,
-  because the batches are oversubscribed on purpose. The baseline is the median
-  of the first 5 normal startups after an image (re)load. The result goes to
+  differed by more than 15% from jitter alone. Batch timings are not used for
+  the startup statistics, because the batches are oversubscribed on purpose.
+  The result goes to
   `<state_dir>/calibration.json`; when that file exists, the saved limit is used
   and calibration is skipped. Afterwards, ready workers more than twice an
   endpoint's allowance are trimmed.
-- **AIMD details:** decisions are at least 10 s apart and use only endpoints
-  that had a startup in the last 60 s. A cut also needs the slowdown to be
-  sustained: the endpoint's last 3 startups must each be slow themselves (same
-  15 % and 5 ms test), because one outlier keeps the EWMA high for several
-  samples. After a cut, that count starts again from zero. The limit grows only if it was actually
-  the bottleneck (a spawn was held back) in the last 60 s.
 - **Generations:** `set_building`, `set_ready` and `set_failed` start a new
   generation. Old ready workers are killed, and late startups from an old
   generation are discarded, so an old image never serves after a reload.

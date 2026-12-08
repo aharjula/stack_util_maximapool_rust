@@ -19,11 +19,9 @@
 //! Worker startups are kept by the pool ([`mp_pool::Pool::startup_histograms`])
 //! and shown as `maximapool_worker_startup_seconds`, labelled with how many
 //! startups were running when each began (`parallel`, itself included, 8
-//! meaning 8 or more). Next to them: each endpoint's startup baseline, the
-//! calibrated parallel startup limit, how often its adaptation cut or raised
-//! the limit, the CPU count and the load average. Together they show whether
-//! startups are slower because many start at once or because the machine is
-//! busy with evaluations.
+//! meaning 8 or more), next to the calibrated parallel startup limit, the
+//! CPU count and the load average. They show whether startups are slower
+//! because many start at once or because the machine is busy.
 //! Nothing here records inputs or outputs.
 
 use mp_pool::PoolStatus;
@@ -258,7 +256,7 @@ impl Metrics {
         }
 
         type Field = fn(&mp_pool::pool::EndpointStatus) -> f64;
-        let gauges: [(&str, &str, &str, Field); 12] = [
+        let gauges: [(&str, &str, &str, Field); 11] = [
             (
                 "maximapool_endpoint_ready",
                 "gauge",
@@ -311,12 +309,6 @@ impl Metrics {
                 |e| e.startup_seconds.unwrap_or(f64::NAN),
             ),
             (
-                "maximapool_startup_baseline_seconds",
-                "gauge",
-                "The startup time slowdowns are measured against (median of the first startups).",
-                |e| e.startup_baseline_seconds.unwrap_or(f64::NAN),
-            ),
-            (
                 "maximapool_worker_memory_bytes",
                 "gauge",
                 "Estimated memory (PSS) per worker.",
@@ -354,22 +346,7 @@ impl Metrics {
                 );
             }
         }
-        header(
-            &mut o,
-            "maximapool_parallel_startup_limit_changes_total",
-            "counter",
-            "Changes of the parallel startup limit by its adaptation.",
-        );
-        let _ = writeln!(
-            o,
-            "maximapool_parallel_startup_limit_changes_total{{direction=\"down\"}} {}",
-            pool.limit_cuts
-        );
-        let _ = writeln!(
-            o,
-            "maximapool_parallel_startup_limit_changes_total{{direction=\"up\"}} {}",
-            pool.limit_raises
-        );
+
         let load = load_average();
         let globals = [
             (
@@ -379,7 +356,7 @@ impl Metrics {
             ),
             (
                 "maximapool_parallel_startup_limit_calibrated",
-                "The parallel startup limit calibration found; the limit adapts from it.",
+                "The parallel startup limit calibration found.",
                 pool.calibrated_limit.map(f64::from).unwrap_or(f64::NAN),
             ),
             (

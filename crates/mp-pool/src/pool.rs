@@ -45,10 +45,12 @@
 //!    4, 6, ... workers are started (three times each), and the first batch
 //!    size whose median startup is at least 15 % (and 5 ms) slower than the
 //!    previous one ends the search. The result is saved in the state
-//!    directory and reused at the next start. Afterwards the limit adapts:
-//!    when startups stay more than 15 % slower than the endpoint's baseline
-//!    it is cut by about a quarter; when they stay near the baseline and the
-//!    limit was actually holding startups back, it grows by one.
+//!    directory and reused at the next start. The limit then stays fixed.
+//!    It used to adapt to startup times measured in service, but those vary
+//!    far more on their own (a single forked startup may take 20 ms or
+//!    300 ms) than with the number of startups running at once, so the
+//!    adaptation reacted to noise and cut loaded pools down to one startup
+//!    at a time. The startup metrics show the times by parallelism.
 //! 7. **Starting.** Endpoints below their allowance get new workers,
 //!    endpoints with waiting requests first, then by the largest shortfall,
 //!    within the parallel limit and the remaining budget. A failed start backs
@@ -87,20 +89,12 @@ use tokio::time::Instant;
 const RATE_WINDOW: Duration = Duration::from_secs(30);
 const HEADROOM: f64 = 1.5;
 const EWMA_ALPHA: f64 = 0.3;
-const BASELINE_SAMPLES: usize = 5;
 const SLOWDOWN: f64 = 1.15;
 /// Differences below this are scheduler jitter, not a slowdown; it matters
 /// for images that start in a few tens of milliseconds.
 const JITTER_SECS: f64 = 0.005;
 /// Each calibration batch size is measured this many times.
 const CALIBRATION_ROUNDS: u32 = 3;
-const NEAR_BASELINE: f64 = 1.05;
-/// A cut needs this many slow startups in a row on one endpoint, not just a
-/// high average: one outlier keeps the EWMA up for several samples.
-const SUSTAINED_SLOW: u32 = 3;
-const AIMD_COOLDOWN: Duration = Duration::from_secs(10);
-const AIMD_GROWTH_AFTER: Duration = Duration::from_secs(60);
-const RECENT: Duration = Duration::from_secs(60);
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
 /// Startup histograms are kept per number of startups running at once, from
 /// 1 to this; the last also holds everything above.
@@ -195,12 +189,8 @@ pub enum AcquireError {
 pub struct PoolStatus {
     /// How many workers may start at the same time.
     pub parallel_limit: u32,
-    /// What calibration found (or the saved result it started from); the
-    /// limit then adapts from it.
+    /// What calibration found (or the saved result it started from).
     pub calibrated_limit: Option<u32>,
-    /// How often the adaptation cut the limit, and how often it raised it.
-    pub limit_cuts: u64,
-    pub limit_raises: u64,
     /// Whether that limit is being calibrated now.
     pub calibrating: bool,
     /// Workers starting now, over all endpoints.
@@ -244,8 +234,6 @@ pub struct EndpointStatus {
     pub requests_per_second: f64,
     /// Average time for a worker to become ready.
     pub startup_seconds: Option<f64>,
-    /// The startup time slowdowns are measured against.
-    pub startup_baseline_seconds: Option<f64>,
     /// Average memory (PSS) of a ready worker, or the default estimate.
     pub worker_memory: Option<u64>,
     /// Memory the endpoint's image holds apart from its workers (the fork
@@ -284,14 +272,9 @@ struct Ep<S: Spawner> {
     arrivals: VecDeque<Instant>,
     rate: f64,
     startup_ewma: Option<f64>,
-    baseline: Option<f64>,
-    first_samples: Vec<f64>,
-    /// Consecutive startups slower than the baseline allows.
-    slow_streak: u32,
     /// Startup times by how many startups ran at once (index 0: alone),
     /// kept across generations: they are cumulative metrics.
     startups: Arc<Vec<Histogram>>,
-    last_startup_at: Option<Instant>,
     memory_ewma: Option<f64>,
     /// The image's own memory (see [`Spawner::image_memory`]), as last sampled.
     image_memory: u64,
@@ -317,15 +300,11 @@ impl<S: Spawner> Ep<S> {
             arrivals: VecDeque::new(),
             rate: 0.0,
             startup_ewma: None,
-            baseline: None,
-            first_samples: Vec::new(),
-            slow_streak: 0,
             startups: Arc::new(
                 (0..STARTUP_CONCURRENCY_LABELS)
                     .map(|_| Histogram::new(Unit::StartupSeconds))
                     .collect(),
             ),
-            last_startup_at: None,
             memory_ewma: None,
             image_memory: 0,
             failures: 0,
@@ -343,9 +322,6 @@ impl<S: Spawner> Ep<S> {
         self.generation += 1;
         victims.extend(self.ready.drain(..).map(|r| r.worker));
         self.startup_ewma = None;
-        self.baseline = None;
-        self.first_samples.clear();
-        self.slow_streak = 0;
         self.failures = 0;
         self.retry_at = None;
         self.last_error = None;
@@ -355,22 +331,11 @@ impl<S: Spawner> Ep<S> {
         self.memory_ewma.map(|m| m as u64).unwrap_or(default)
     }
 
-    fn record_startup(&mut self, secs: f64, now: Instant) {
+    fn record_startup(&mut self, secs: f64) {
         self.startup_ewma = Some(match self.startup_ewma {
             Some(e) => e + EWMA_ALPHA * (secs - e),
             None => secs,
         });
-        self.last_startup_at = Some(now);
-        match self.baseline {
-            Some(b) if is_slow(secs, b) => self.slow_streak += 1,
-            _ => self.slow_streak = 0,
-        }
-        if self.baseline.is_none() {
-            self.first_samples.push(secs);
-            if self.first_samples.len() >= BASELINE_SAMPLES {
-                self.baseline = Some(median(&mut self.first_samples.clone()));
-            }
-        }
     }
 
     /// Hands a worker to the first waiter still waiting, or keeps it.
@@ -416,13 +381,8 @@ struct State<S: Spawner> {
     eps: BTreeMap<String, Ep<S>>,
     limit: u32,
     calibrated: Option<u32>,
-    limit_cuts: u64,
-    limit_raises: u64,
     starting_total: u32,
     calib: Calib,
-    last_change: Option<Instant>,
-    good_since: Option<Instant>,
-    saturated_at: Option<Instant>,
     available: u64,
     /// What the pool could use, fixed at each memory sample: available memory
     /// plus what its own workers hold (ready ones as measured, starting and
@@ -531,13 +491,8 @@ impl<S: Spawner> Pool<S> {
                 eps: BTreeMap::new(),
                 limit,
                 calibrated,
-                limit_cuts: 0,
-                limit_raises: 0,
                 starting_total: 0,
                 calib,
-                last_change: None,
-                good_since: None,
-                saturated_at: None,
                 available: 0,
                 capacity: 0,
                 last_memory_sample: None,
@@ -718,8 +673,6 @@ impl<S: Spawner> Pool<S> {
         PoolStatus {
             parallel_limit: st.limit,
             calibrated_limit: st.calibrated,
-            limit_cuts: st.limit_cuts,
-            limit_raises: st.limit_raises,
             calibrating: matches!(st.calib, Calib::Running { .. }),
             starting: st.starting_total,
             available_memory: st.available,
@@ -749,7 +702,6 @@ impl<S: Spawner> Pool<S> {
                     allowed: ep.allowed,
                     requests_per_second: ep.rate,
                     startup_seconds: ep.startup_ewma,
-                    startup_baseline_seconds: ep.baseline,
                     worker_memory: Some(ep.worker_memory(default_mem)),
                     image_memory: ep.image_memory,
                     spawned: ep.spawned,
@@ -911,11 +863,8 @@ fn tick<S: Spawner>(shared: &Arc<Shared<S>>) -> bool {
             }
         }
 
-        // 6. Calibration and AIMD.
+        // 6. Calibration.
         calibrate(st, set, now, default_mem, &mut launches);
-        if matches!(st.calib, Calib::Done) {
-            aimd(st, now);
-        }
 
         // 7. Normal spawning; paused only while calibration batches run.
         if !matches!(st.calib, Calib::Running { .. }) {
@@ -944,7 +893,6 @@ fn tick<S: Spawner>(shared: &Arc<Shared<S>>) -> bool {
                         break;
                     }
                     if st.starting_total >= st.limit {
-                        st.saturated_at = Some(now);
                         break;
                     }
                     // The first worker of an endpoint starts regardless of
@@ -1186,60 +1134,6 @@ fn finish_calibration<S: Spawner>(st: &mut State<S>, set: &PoolSettings, limit: 
     }
 }
 
-fn is_slow(secs: f64, baseline: f64) -> bool {
-    secs > baseline * SLOWDOWN && secs - baseline >= JITTER_SECS
-}
-
-fn aimd<S: Spawner>(st: &mut State<S>, now: Instant) {
-    if st.last_change.is_some_and(|t| now - t < AIMD_COOLDOWN) {
-        return;
-    }
-    let recent: Vec<(f64, f64, u32)> = st
-        .eps
-        .values()
-        .filter(|e| e.last_startup_at.is_some_and(|t| now - t <= RECENT))
-        .filter_map(|e| Some((e.startup_ewma?, e.baseline?, e.slow_streak)))
-        .collect();
-    if recent.is_empty() {
-        st.good_since = None;
-        return;
-    }
-    if recent
-        .iter()
-        .any(|&(e, b, streak)| is_slow(e, b) && streak >= SUSTAINED_SLOW)
-    {
-        let cut = (st.limit * 3 / 4).min(st.limit.saturating_sub(1)).max(1);
-        if cut != st.limit {
-            tracing::info!(
-                "startups slowed down; parallel startup limit {} -> {cut}",
-                st.limit
-            );
-            st.limit = cut;
-            st.limit_cuts += 1;
-        }
-        // Further cuts need fresh evidence.
-        for e in st.eps.values_mut() {
-            e.slow_streak = 0;
-        }
-        st.last_change = Some(now);
-        st.good_since = None;
-    } else if recent.iter().all(|&(e, b, _)| e <= b * NEAR_BASELINE) {
-        let since = *st.good_since.get_or_insert(now);
-        if now - since >= AIMD_GROWTH_AFTER && st.saturated_at.is_some_and(|t| now - t <= RECENT) {
-            st.limit += 1;
-            st.limit_raises += 1;
-            tracing::info!(
-                "startups at baseline; parallel startup limit raised to {}",
-                st.limit
-            );
-            st.last_change = Some(now);
-            st.good_since = Some(now);
-        }
-    } else {
-        st.good_since = None;
-    }
-}
-
 fn launch<S: Spawner>(
     shared: Arc<Shared<S>>,
     name: String,
@@ -1282,7 +1176,7 @@ fn launch<S: Spawner>(
                             // Calibration batches are oversubscribed on
                             // purpose; they would distort the statistics.
                             if !calibrating {
-                                ep.record_startup(secs, now);
+                                ep.record_startup(secs);
                                 let i = concurrent.clamp(1, STARTUP_CONCURRENCY_LABELS) - 1;
                                 ep.startups[i as usize].observe(Duration::from_secs_f64(secs));
                             }

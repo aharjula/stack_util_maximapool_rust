@@ -511,9 +511,8 @@ async fn health<S: Spawner>(app: &App<S>, name: &str) -> Response {
     }
 }
 
-/// An endpoint's worker startups for its status page: the baseline the
-/// adaptation of the parallel startup limit compares with, the moving
-/// average, and the startup times by how many startups ran at once.
+/// An endpoint's worker startups for its status page: the moving average,
+/// and the startup times by how many startups ran at once.
 fn startups_json<S: Spawner>(
     app: &App<S>,
     name: &str,
@@ -533,7 +532,6 @@ fn startups_json<S: Spawner>(
         })
         .collect();
     json!({
-        "baseline_seconds": pool.and_then(|p| p.startup_baseline_seconds),
         "moving_average_seconds": pool.and_then(|p| p.startup_seconds),
         "by_parallel_startups": by_parallel,
     })
@@ -598,8 +596,6 @@ pub fn overview_json<S: Spawner>(app: &App<S>, show_protected: bool) -> (Value, 
         "pool": {
             "parallel_startup_limit": status.parallel_limit,
             "parallel_startup_limit_calibrated": status.calibrated_limit,
-            "parallel_startup_limit_cuts": status.limit_cuts,
-            "parallel_startup_limit_raises": status.limit_raises,
             "cpus": std::thread::available_parallelism().map(|n| n.get()).ok(),
             "load_average": std::fs::read_to_string("/proc/loadavg")
                 .ok()
