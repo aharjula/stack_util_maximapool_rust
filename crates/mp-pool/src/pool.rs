@@ -89,6 +89,12 @@ use tokio::time::Instant;
 const RATE_WINDOW: Duration = Duration::from_secs(30);
 const HEADROOM: f64 = 1.5;
 const EWMA_ALPHA: f64 = 0.3;
+/// How old a ready worker's memory measurement may get before it is taken
+/// again. Every worker is measured when it becomes ready; an idle one
+/// changes only as the pages it shares with others gain or lose sharers.
+/// Measuring every ready worker every second walked the page tables of
+/// dozens of processes each second, under the state lock.
+const REMEASURE_AFTER: Duration = Duration::from_secs(30);
 const SLOWDOWN: f64 = 1.15;
 /// Differences below this are scheduler jitter, not a slowdown; it matters
 /// for images that start in a few tens of milliseconds.
@@ -260,6 +266,8 @@ struct ReadyWorker<W> {
     worker: W,
     since: Instant,
     memory: Option<u64>,
+    /// When `memory` was measured.
+    measured: Instant,
 }
 
 type Waiter<W> = oneshot::Sender<Result<W, AcquireError>>;
@@ -357,6 +365,7 @@ impl<S: Spawner> Ep<S> {
         self.ready.push_back(ReadyWorker {
             worker,
             since: now,
+            measured: now,
             memory,
         });
     }
@@ -772,6 +781,10 @@ fn tick<S: Spawner>(shared: &Arc<Shared<S>>) -> bool {
                     _ => 0,
                 };
                 for r in ep.ready.iter_mut() {
+                    if r.memory.is_some() && now - r.measured < REMEASURE_AFTER {
+                        continue;
+                    }
+                    r.measured = now;
                     if let Some(m) = r.worker.memory_bytes() {
                         r.memory = Some(m);
                         ep.memory_ewma = Some(match ep.memory_ewma {
