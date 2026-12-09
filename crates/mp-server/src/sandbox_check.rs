@@ -122,7 +122,7 @@ async fn fork_checks(
         ));
     }
     let launcher = mp_pool::fork::ForkLauncher {
-        mother: mp_pool::fork::Mother::new(endpoint, &manifest, &scratch.join("mother")),
+        mother: mp_pool::fork::Mother::new(endpoint, &manifest, &scratch.join("mother"), sandbox),
         isolation: std::sync::Arc::new(sandbox.clone()),
     };
     let dir = scratch.join("fork");

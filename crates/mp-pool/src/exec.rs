@@ -220,6 +220,7 @@ impl ExecSpawner {
                 endpoint,
                 &manifest,
                 &self.tmp_dir.join(format!("{endpoint}-mother")),
+                self.isolation.clone(),
             ))
         });
         WorkerImage { manifest, mother }

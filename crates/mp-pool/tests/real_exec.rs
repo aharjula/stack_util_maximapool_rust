@@ -208,7 +208,12 @@ async fn spawner_and_pool(fork: bool) {
         let sandbox =
             mp_sandbox::Sandbox::new(mp_sandbox::SandboxSettings::from_config(&cfg)).unwrap();
         let launcher = mp_pool::fork::ForkLauncher {
-            mother: mp_pool::fork::Mother::new("check", &manifest, &tmp.join("check-mother")),
+            mother: mp_pool::fork::Mother::new(
+                "check",
+                &manifest,
+                &tmp.join("check-mother"),
+                &sandbox,
+            ),
             isolation: Arc::new(sandbox.clone()),
         };
         let scratch = tmp.join("checks");

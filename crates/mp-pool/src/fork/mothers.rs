@@ -61,6 +61,7 @@ const MIN_FORKS: u32 = 20;
 pub struct Mothers {
     endpoint: String,
     manifest: Manifest,
+    isolation: Arc<dyn mp_sandbox::Isolation>,
     /// Where the mothers run and keep their compiled code (shared: the
     /// first compiles it, the others start once it exists).
     dir: PathBuf,
@@ -144,15 +145,21 @@ pub(crate) fn decide(
 impl Mothers {
     /// One mother for `endpoint`'s image, started on first use; more
     /// follow while they are busy, up to `max`.
-    pub fn new(endpoint: &str, manifest: &Manifest, dir: &Path) -> Self {
+    pub fn new(
+        endpoint: &str,
+        manifest: &Manifest,
+        dir: &Path,
+        isolation: Arc<dyn mp_sandbox::Isolation>,
+    ) -> Self {
         Mothers {
             endpoint: endpoint.to_string(),
             manifest: manifest.clone(),
+            isolation: isolation.clone(),
             dir: dir.to_path_buf(),
             max: AtomicU32::new(1),
             inner: Mutex::new(Inner {
                 slots: vec![Slot {
-                    mother: Arc::new(Mother::new(endpoint, manifest, dir)),
+                    mother: Arc::new(Mother::new(endpoint, manifest, dir, &*isolation)),
                     in_hand: 0,
                 }],
                 starting: false,
@@ -280,7 +287,12 @@ impl Mothers {
     }
 
     async fn add(self: Arc<Self>, share: f64) {
-        let mother = Arc::new(Mother::new(&self.endpoint, &self.manifest, &self.dir));
+        let mother = Arc::new(Mother::new(
+            &self.endpoint,
+            &self.manifest,
+            &self.dir,
+            &*self.isolation,
+        ));
         let started = mother.start_now().await;
         let mut inner = self.lock();
         inner.starting = false;

@@ -587,7 +587,8 @@ child was created in its cgroup."
                                     (sb-int:strerror errno)))))
     (values (sb-posix:fork) nil)))
 
-(defun run (socket &key (close-range 436) (mount-setattr 442) clone3 (capabilities 0))
+(defun run (socket &key (close-range 436) (mount-setattr 442) clone3 (capabilities 0)
+                      (unshare 0))
   "Serves fork requests on SOCKET. Returns only in a child, which then goes
 on as a worker."
   (setf *sys-close-range* close-range
@@ -600,6 +601,13 @@ on as a worker."
   ;; stopped, so that the one started again inherits the lowered set.
   (sb-impl::finalizer-thread-stop)
   (keep-capabilities capabilities)
+  ;; Namespaces the workers share (UNSHARE, CLONE_NEW* flags): the plans
+  ;; leave them out. Namespaces are per thread too.
+  (unless (zerop unshare)
+    (when (minusp (libc "unshare" sb-alien:int (sb-alien:int unshare)))
+      (reply socket (list :error (format nil "cannot create the workers' shared namespaces (unshare ~a): ~a"
+                                         unshare (sb-int:strerror (sb-alien:get-errno)))))
+      (c-exit 1)))
   (sb-impl::finalizer-thread-start)
   ;; Every page the mother touches is shared with, and so charged to, the
   ;; workers forked after it. With SBCL's default of collecting every 50 MB

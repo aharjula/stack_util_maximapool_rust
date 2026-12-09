@@ -10,6 +10,13 @@
 //!   `process_vm_writev`);
 //! * mounting, in both the old and the new mount API, `unshare`, `setns`, and
 //!   `clone` with namespace flags;
+//! * creating sockets (`socket`): the workers of one fork spawner mother
+//!   share an empty network namespace, and with it the abstract Unix socket
+//!   namespace (see `Isolation::fork_mother_namespaces`). Maxima on SBCL,
+//!   GCL and CLISP, and gnuplot, do not need sockets (measured with every
+//!   combination, plots included; CLISP's user lookup asks nscd through one
+//!   and falls back to the files). `socketpair` stays allowed: its sockets
+//!   have no address, and GCL 5.49 uses it;
 //! * `bpf`, kernel keyrings, `kexec`, kernel modules, `perf_event_open`,
 //!   `userfaultfd`, file handles, swap, `reboot`, `acct`, `quotactl`,
 //!   `syslog`, `fanotify`, `io_uring`, `vhangup`;
@@ -61,6 +68,7 @@ pub fn denied_syscalls() -> Vec<(&'static str, libc::c_long)> {
     #[allow(unused_mut)]
     let mut v = vec![
         ("ptrace", libc::SYS_ptrace),
+        ("socket", libc::SYS_socket),
         ("process_vm_readv", libc::SYS_process_vm_readv),
         ("process_vm_writev", libc::SYS_process_vm_writev),
         ("mount", libc::SYS_mount),
@@ -259,6 +267,11 @@ mod tests {
         assert_eq!(run(&p, AUDIT_ARCH, libc::SYS_ptrace as u32, 0), deny);
         assert_eq!(run(&p, AUDIT_ARCH, libc::SYS_mount as u32, 0), deny);
         assert_eq!(run(&p, AUDIT_ARCH, libc::SYS_unshare as u32, 0), deny);
+        assert_eq!(run(&p, AUDIT_ARCH, libc::SYS_socket as u32, 0), deny);
+        assert_eq!(
+            run(&p, AUDIT_ARCH, libc::SYS_socketpair as u32, 0),
+            SECCOMP_RET_ALLOW
+        );
         assert_eq!(
             run(&p, AUDIT_ARCH, libc::SYS_clone3 as u32, 0),
             SECCOMP_RET_ERRNO | libc::ENOSYS as u32

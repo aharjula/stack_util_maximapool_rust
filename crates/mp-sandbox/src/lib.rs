@@ -142,9 +142,29 @@ pub trait Isolation: Send + Sync {
         writable: &[PathBuf],
     ) -> std::io::Result<Box<dyn Confinement>>;
 
+    /// Namespaces (`CLONE_NEW*` flags) a fork spawner's mother must create
+    /// for itself before its first fork, so that its children share them:
+    /// [`Isolation::confine_fork`] leaves them out of each child's plan.
+    ///
+    /// The network namespace is one of them. Creating one takes the
+    /// kernel's global pernet lock, which network namespace cleanup also
+    /// holds: at hundreds of startups a second it took 5 ms on average and
+    /// 16 ms at p90, nearly all of the child's namespace setup. An empty
+    /// network namespace shared by one mother's workers isolates them from
+    /// the host as well as one each. What workers in one network namespace
+    /// could share is the abstract Unix socket namespace, so the seccomp
+    /// filter denies `socket()` (measured: Maxima on SBCL, GCL and CLISP,
+    /// and gnuplot, do not need it). A mother that cannot create the
+    /// namespace does not start, and the endpoint uses the exec spawner.
+    fn fork_mother_namespaces(&self) -> libc::c_int {
+        0
+    }
+
     /// The same confinement for a process that a fork spawner's mother
     /// starts: instead of preparing a command, it returns the plan for the
-    /// mother's child to run, which must start in `cwd`.
+    /// mother's child to run, which must start in `cwd`. The namespaces of
+    /// [`Isolation::fork_mother_namespaces`] are the mother's, not created
+    /// again.
     fn confine_fork(
         &self,
         profile: &Profile,
@@ -628,6 +648,14 @@ impl Isolation for Sandbox {
         Ok(Box::new(lease))
     }
 
+    fn fork_mother_namespaces(&self) -> libc::c_int {
+        if self.inner.active.net_namespace && self.inner.active.seccomp {
+            libc::CLONE_NEWNET
+        } else {
+            0
+        }
+    }
+
     fn confine_fork(
         &self,
         profile: &Profile,
@@ -635,7 +663,8 @@ impl Isolation for Sandbox {
         cwd: &Path,
     ) -> std::io::Result<(Box<dyn Confinement>, ForkPlan)> {
         let cwd = std::path::absolute(cwd)?;
-        let (lease, plan, report) = self.prepare(profile, writable, Some(&cwd))?;
+        let (lease, mut plan, report) = self.prepare(profile, writable, Some(&cwd))?;
+        plan.unshare_flags &= !self.fork_mother_namespaces();
         let ops = Ops {
             ops: plan.ops(),
             report: None,

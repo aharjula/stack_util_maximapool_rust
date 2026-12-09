@@ -161,7 +161,7 @@ fn start() -> Running {
              [[maxima]]\npath = \"{}\"\n[pool]\ndefault_floor = 2\n\
              [isolation]\nseparate_uids = false\nmount_namespace = false\npid_namespace = false\n\
              ipc_namespace = false\nuts_namespace = false\nnet_namespace = false\n\
-             seccomp = false\ncgroups = false\n",
+             seccomp = true\ncgroups = false\n",
                 maxima.display()
             ),
         )
@@ -264,6 +264,12 @@ fn serves_stack_requests() {
     assert_eq!(request(addr, "GET", "/readyz", "").status, 200);
     let m = request(addr, "GET", "/metrics", "");
     let m = String::from_utf8_lossy(&m.body);
+    // The plot above ran under the seccomp filter, which denies socket():
+    // neither Maxima nor gnuplot needs one.
+    assert!(
+        m.contains("maximapool_isolation_layer{layer=\"seccomp\"} 1"),
+        "seccomp is not active"
+    );
     assert!(m.contains("maximapool_requests_total{endpoint=\"stack\",outcome=\"ok\"} 2"));
     // Startups are timed step by step; forked ones down to the CPU.
     for phase in ["directory", "confine", "ready"] {

@@ -130,6 +130,9 @@ pub struct Mother {
     state: tokio::sync::Mutex<State>,
     /// The running mother's pid, 0 when none: readable without the lock.
     pid: std::sync::atomic::AtomicU32,
+    /// Namespaces the mother creates for itself and its children share
+    /// (see [`mp_sandbox::Isolation::fork_mother_namespaces`]).
+    namespaces: libc::c_int,
 }
 
 /// How a fork request spent its time, apart from the fork itself.
@@ -157,8 +160,15 @@ struct Running {
 
 impl Mother {
     /// A mother for `endpoint`'s image described by `manifest`, which keeps
-    /// its compiled code in `dir`. Nothing starts until the first fork.
-    pub fn new(endpoint: &str, manifest: &Manifest, dir: &Path) -> Mother {
+    /// its compiled code in `dir`, for children confined by `isolation`
+    /// (the namespaces their plans leave to the mother come from it).
+    /// Nothing starts until the first fork.
+    pub fn new(
+        endpoint: &str,
+        manifest: &Manifest,
+        dir: &Path,
+        isolation: &dyn mp_sandbox::Isolation,
+    ) -> Mother {
         Mother {
             endpoint: endpoint.to_string(),
             argv: manifest.run_argv.clone(),
@@ -166,6 +176,7 @@ impl Mother {
             dir: dir.to_path_buf(),
             state: tokio::sync::Mutex::new(State::default()),
             pid: std::sync::atomic::AtomicU32::new(0),
+            namespaces: isolation.fork_mother_namespaces(),
         }
     }
 
@@ -440,12 +451,13 @@ impl Mother {
 
         let mut stdin = process.stdin.take().expect("piped stdin");
         let load = format!(
-            ":lisp (load {})\n:lisp (maximapool-mother:run 3 :close-range {} :mount-setattr {} :clone3 {} :capabilities {})\n",
+            ":lisp (load {})\n:lisp (maximapool-mother:run 3 :close-range {} :mount-setattr {} :clone3 {} :capabilities {} :unshare {})\n",
             maxima_string(fasl),
             libc::SYS_close_range,
             libc::SYS_mount_setattr,
             libc::SYS_clone3,
             MOTHER_CAPABILITIES,
+            self.namespaces,
         );
         stdin
             .write_all(load.as_bytes())
@@ -471,6 +483,7 @@ impl Mother {
                     );
                 }
             }
+            Reply::Error(e) => return Err(e),
             other => return Err(format!("unexpected first message {other:?}")),
         }
         Ok(Running {
