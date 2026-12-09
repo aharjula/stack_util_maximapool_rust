@@ -533,6 +533,10 @@ impl Spawner for ExecSpawner {
         image.mother.as_ref().map_or(0, |m| m.memory_bytes())
     }
 
+    fn image_cpu(&self, image: &WorkerImage) -> Option<(Duration, Duration)> {
+        image.mother.as_ref()?.pid().and_then(schedstat)
+    }
+
     fn startup_phases(&self) -> Vec<(&'static str, &Histogram)> {
         self.phases.iter().collect()
     }

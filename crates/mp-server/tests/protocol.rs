@@ -459,6 +459,8 @@ async fn pages_health_and_metrics() {
         "maximapool_parallel_startup_limit_calibrated 4",
         "maximapool_cpus ",
         "maximapool_load_average_1m ",
+        "maximapool_server_cpu_seconds_total{mode=\"user\"} ",
+        "maximapool_server_threads ",
         "maximapool_isolation_layer{layer=\"seccomp\"} 1",
     ] {
         assert!(m.contains(line), "missing {line}\n{m}");

@@ -261,6 +261,10 @@ fn serves_stack_requests() {
         );
     }
     let forked = std::env::var("MP_TEST_SPAWNER").map_or(true, |s| s == "fork");
+    assert_eq!(
+        m.contains("maximapool_mother_cpu_seconds_total{endpoint=\"stack\",state=\"running\"}"),
+        forked
+    );
     for phase in [
         "mother_queue",
         "fork",

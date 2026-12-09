@@ -239,6 +239,9 @@ pub struct EndpointStatus {
     /// Memory the endpoint's image holds apart from its workers (the fork
     /// spawner's mother), as last measured.
     pub image_memory: u64,
+    /// CPU time of the endpoint's image apart from its workers (the fork
+    /// spawner's mother since it started): on a CPU, and waiting for one.
+    pub image_cpu: Option<(Duration, Duration)>,
     /// Workers started since the endpoint was registered.
     pub spawned: u64,
     /// Requests served.
@@ -704,6 +707,10 @@ impl<S: Spawner> Pool<S> {
                     startup_seconds: ep.startup_ewma,
                     worker_memory: Some(ep.worker_memory(default_mem)),
                     image_memory: ep.image_memory,
+                    image_cpu: match &ep.phase {
+                        Phase::Ready(image) => self.shared.spawner.image_cpu(image),
+                        _ => None,
+                    },
                     spawned: ep.spawned,
                     served: ep.served,
                     last_spawn_error: ep.last_error.clone(),

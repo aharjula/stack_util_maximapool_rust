@@ -596,6 +596,11 @@ pub fn overview_json<S: Spawner>(app: &App<S>, show_protected: bool) -> (Value, 
         "pool": {
             "parallel_startup_limit": status.parallel_limit,
             "parallel_startup_limit_calibrated": status.calibrated_limit,
+            "server_cpu_seconds": crate::metrics::server_cpu().map(|c| serde_json::json!({
+                "user": c.user,
+                "system": c.system,
+                "threads": c.threads,
+            })),
             "startup_phases": app
                 .pool
                 .spawner()

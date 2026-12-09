@@ -81,6 +81,14 @@ pub trait Spawner: Send + Sync + 'static {
         0
     }
 
+    /// CPU time an image's own process has used, apart from its workers:
+    /// for the fork spawner, the mother's time on a CPU and waiting for one
+    /// since it started.
+    fn image_cpu(&self, image: &Self::Image) -> Option<(Duration, Duration)> {
+        let _ = image;
+        None
+    }
+
     /// Where startups spent their time, by step, if the spawner times them.
     fn startup_phases(&self) -> Vec<(&'static str, &crate::histogram::Histogram)> {
         Vec::new()

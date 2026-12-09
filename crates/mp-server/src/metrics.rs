@@ -20,9 +20,13 @@
 //! and shown as `maximapool_worker_startup_seconds`, labelled with how many
 //! startups were running when each began (`parallel`, itself included, 8
 //! meaning 8 or more), and by step (`maximapool_worker_startup_phase_seconds`,
-//! see [`mp_pool::exec::STARTUP_PHASES`]), next to the calibrated parallel startup limit, the
-//! CPU count and the load average. They show whether startups are slower
-//! because many start at once or because the machine is busy.
+//! see [`mp_pool::exec::STARTUP_PHASES`]), next to the calibrated parallel
+//! startup limit, the CPU count and the load average. They show whether
+//! startups are slower because many start at once or because the machine is
+//! busy. The CPU time of the server process itself
+//! (`maximapool_server_cpu_seconds_total`, user and system) and of each fork
+//! spawner mother (`maximapool_mother_cpu_seconds_total`, running and
+//! waiting for a CPU) show whether either of them is what limits startups.
 //! Nothing here records inputs or outputs.
 
 use mp_pool::PoolStatus;
@@ -350,6 +354,51 @@ impl Metrics {
         }
         header(
             &mut o,
+            "maximapool_mother_cpu_seconds_total",
+            "counter",
+            "CPU time of each fork spawner mother since it started: on a CPU \
+             (state=\"running\") and runnable but waiting for one (state=\"waiting\").",
+        );
+        for e in &pool.endpoints {
+            if let Some((run, wait)) = e.image_cpu {
+                for (state, d) in [("running", run), ("waiting", wait)] {
+                    let _ = writeln!(
+                        o,
+                        "maximapool_mother_cpu_seconds_total{{endpoint=\"{}\",state=\"{state}\"}} {}",
+                        esc(&e.name),
+                        num(d.as_secs_f64())
+                    );
+                }
+            }
+        }
+        if let Some(cpu) = server_cpu() {
+            header(
+                &mut o,
+                "maximapool_server_cpu_seconds_total",
+                "counter",
+                "CPU time of the server process itself (not its workers or mothers), \
+                 in user and kernel (system) mode.",
+            );
+            let _ = writeln!(
+                o,
+                "maximapool_server_cpu_seconds_total{{mode=\"user\"}} {}",
+                num(cpu.user)
+            );
+            let _ = writeln!(
+                o,
+                "maximapool_server_cpu_seconds_total{{mode=\"system\"}} {}",
+                num(cpu.system)
+            );
+            header(
+                &mut o,
+                "maximapool_server_threads",
+                "gauge",
+                "Threads of the server process.",
+            );
+            let _ = writeln!(o, "maximapool_server_threads {}", cpu.threads);
+        }
+        header(
+            &mut o,
             "maximapool_worker_startup_phase_seconds",
             "histogram",
             "Where worker startups spent their time, step by step (all endpoints). \
@@ -439,6 +488,35 @@ impl Metrics {
         }
         o
     }
+}
+
+/// The server process's own CPU time, from `/proc/self/stat`.
+pub struct ServerCpu {
+    /// Seconds in user mode.
+    pub user: f64,
+    /// Seconds in the kernel on the process's behalf.
+    pub system: f64,
+    pub threads: u64,
+}
+
+/// The server's CPU time so far; `None` where `/proc/self/stat` cannot be
+/// read.
+pub fn server_cpu() -> Option<ServerCpu> {
+    let stat = std::fs::read_to_string("/proc/self/stat").ok()?;
+    // The command name may contain spaces; the fields follow its ')'.
+    let fields: Vec<&str> = stat[stat.rfind(')')? + 1..].split_whitespace().collect();
+    // SAFETY: sysconf has no preconditions.
+    let ticks = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+    if ticks <= 0 {
+        return None;
+    }
+    let field = |i: usize| fields.get(i)?.parse::<u64>().ok();
+    Some(ServerCpu {
+        // utime and stime are fields 14 and 15, num_threads field 20.
+        user: field(11)? as f64 / ticks as f64,
+        system: field(12)? as f64 / ticks as f64,
+        threads: field(17)?,
+    })
 }
 
 /// The 1 and 5 minute load averages, NaN where `/proc/loadavg` cannot be read.
