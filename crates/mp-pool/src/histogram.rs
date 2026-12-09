@@ -8,8 +8,14 @@ use std::fmt::Write;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-/// Upper bounds of the time buckets, in microseconds (5 ms to 2 min).
-const TIME_BOUNDS_US: [u64; 14] = [
+/// Upper bounds of the time buckets, in microseconds (0.25 ms to 2 min).
+/// A request that finds a ready worker waits well under a millisecond.
+const TIME_BOUNDS_US: [u64; 19] = [
+    250,
+    500,
+    1_000,
+    2_000,
+    3_000,
     5_000,
     10_000,
     25_000,
@@ -47,12 +53,13 @@ const SIZE_BOUNDS: [u64; 17] = [
     32 << 20,
 ];
 
-/// Upper bounds of the worker startup buckets, in microseconds (5 ms to
-/// 30 s): fine below a tenth of a second, where forked workers start.
-const STARTUP_BOUNDS_US: [u64; 22] = [
-    5_000, 10_000, 15_000, 20_000, 25_000, 30_000, 40_000, 50_000, 75_000, 100_000, 150_000,
-    200_000, 300_000, 500_000, 750_000, 1_000_000, 1_500_000, 2_000_000, 3_000_000, 5_000_000,
-    10_000_000, 30_000_000,
+/// Upper bounds of the worker startup buckets, in microseconds (0.25 ms
+/// to 30 s): fine below a tenth of a second, where forked workers start.
+/// On a fast machine, most steps of a forked startup take 0.5–4 ms.
+const STARTUP_BOUNDS_US: [u64; 27] = [
+    250, 500, 1_000, 2_000, 3_000, 5_000, 10_000, 15_000, 20_000, 25_000, 30_000, 40_000, 50_000,
+    75_000, 100_000, 150_000, 200_000, 300_000, 500_000, 750_000, 1_000_000, 1_500_000, 2_000_000,
+    3_000_000, 5_000_000, 10_000_000, 30_000_000,
 ];
 
 /// What a [`Histogram`] measures.
@@ -273,5 +280,15 @@ mod tests {
         assert!(out.contains("t_sum{e=\"a\"} 0.705"), "{out}");
         assert_eq!(t.summary()["p50"], 0.005);
         assert_eq!(t.summary()["p90"], 1.0);
+
+        // Sub-millisecond steps of a forked startup.
+        let f = Histogram::new(Unit::StartupSeconds);
+        f.observe(Duration::from_micros(200));
+        f.observe(Duration::from_micros(1_500));
+        let mut out = String::new();
+        f.render(&mut out, "f", "e=\"a\"");
+        assert!(out.contains("f_bucket{e=\"a\",le=\"0.00025\"} 1"), "{out}");
+        assert!(out.contains("f_bucket{e=\"a\",le=\"0.002\"} 2"), "{out}");
+        assert!(out.contains("f_bucket{e=\"a\",le=\"0.003\"} 2"), "{out}");
     }
 }
