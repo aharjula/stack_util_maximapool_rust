@@ -824,13 +824,25 @@ impl Confinement for Lease {
 impl Drop for Lease {
     fn drop(&mut self) {
         let mut clean = true;
+        // Every process of a confined worker runs in its cgroup: the plan
+        // joins it first (or the process is created in it), before the
+        // worker uid is taken, children inherit it, and a worker cannot move
+        // itself out. So when the kernel confirms the cgroup empty, no
+        // process of the uid is left, and neither the helper that kills the
+        // uid's processes nor the scan of every process in /proc (which
+        // took most of the server's CPU at a few hundred startups a second
+        // on a machine with a thousand processes) can find anything.
+        let mut emptied = false;
         if let Some(cg) = self.cgroup.take() {
-            clean &= cg.destroy();
+            emptied = cg.destroy();
+            clean &= emptied;
         }
         if let Some(uid) = self.uid {
-            kill_uid(uid);
             let mut tries = 0;
-            while uids::uid_has_processes(uid) {
+            if !emptied {
+                kill_uid(uid);
+            }
+            while !emptied && uids::uid_has_processes(uid) {
                 tries += 1;
                 if tries > 50 {
                     tracing::warn!("processes of worker uid {uid} survived; quarantining the uid");

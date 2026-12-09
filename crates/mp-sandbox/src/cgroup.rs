@@ -194,32 +194,35 @@ impl WorkerCgroup {
     }
 
     /// Kills everything inside and removes the cgroup. Returns whether the
-    /// cgroup was confirmed empty.
+    /// cgroup was confirmed empty: then no process that was in it is left.
     pub fn destroy(self) -> bool {
         kill_and_remove(&self.path, Duration::from_secs(2))
     }
 }
 
+/// Kills everything in the cgroup at `path` and removes it. Returns whether
+/// the kernel confirmed it empty (`populated 0`), which means every process
+/// that was ever in it is gone. A cgroup that cannot be removed although
+/// empty is only logged.
 fn kill_and_remove(path: &Path, wait: Duration) -> bool {
     let _ = write_file(&path.join("cgroup.kill"), "1");
     let deadline = Instant::now() + wait;
-    loop {
-        if !read_key(&path.join("cgroup.events"), "populated").is_some_and(|n| n > 0) {
-            break;
+    let emptied = loop {
+        match read_key(&path.join("cgroup.events"), "populated") {
+            Some(0) => break true,
+            // Unreadable: try to remove it, but nothing is confirmed.
+            None => break false,
+            Some(_) if Instant::now() > deadline => {
+                tracing::warn!("cgroup {} still populated after kill", path.display());
+                return false;
+            }
+            Some(_) => std::thread::sleep(Duration::from_millis(5)),
         }
-        if Instant::now() > deadline {
-            tracing::warn!("cgroup {} still populated after kill", path.display());
-            return false;
-        }
-        std::thread::sleep(Duration::from_millis(5));
+    };
+    if let Err(e) = fs::remove_dir(path) {
+        tracing::warn!("cannot remove cgroup {}: {e}", path.display());
     }
-    match fs::remove_dir(path) {
-        Ok(()) => true,
-        Err(e) => {
-            tracing::warn!("cannot remove cgroup {}: {e}", path.display());
-            false
-        }
-    }
+    emptied
 }
 
 /// Whether PID 1 is this program acting as our init (we are its child).
