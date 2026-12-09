@@ -37,6 +37,10 @@ zip.workspace = true
 tokio-rustls.workspace = true
 rustls-pki-types.workspace = true
 
+[features]
+# See mp-pool's feature of the same name.
+startup-detail = ["mp-pool/startup-detail"]
+
 [dev-dependencies]
 tempfile.workspace = true
 tower.workspace = true

@@ -284,20 +284,22 @@ fn serves_stack_requests() {
         m.contains("maximapool_mothers{endpoint=\"stack\"} 1"),
         forked
     );
-    for phase in [
-        "mother_queue",
-        "fork",
-        "on_cpu",
-        "waiting_for_cpu",
-        "blocked",
-        "child_threads",
-        "child_to_ready",
+    let detail = cfg!(feature = "startup-detail");
+    for (phase, expected) in [
+        ("mother_queue", forked),
+        ("fork", forked),
+        ("ready", true),
+        ("on_cpu", forked && detail),
+        ("waiting_for_cpu", forked && detail),
+        ("blocked", forked && detail),
+        ("child_threads", forked && detail),
+        ("child_to_ready", forked && detail),
     ] {
         assert_eq!(
             m.contains(&format!(
                 "maximapool_worker_startup_phase_seconds_count{{phase=\"{phase}\"}}"
             )),
-            forked,
+            expected,
             "{phase}"
         );
     }

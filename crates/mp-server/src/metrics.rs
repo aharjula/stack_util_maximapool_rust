@@ -20,7 +20,8 @@
 //! and shown as `maximapool_worker_startup_seconds`, labelled with how many
 //! startups were running when each began (`parallel`, itself included, 8
 //! meaning 8 or more), and by step (`maximapool_worker_startup_phase_seconds`,
-//! see [`mp_pool::exec::STARTUP_PHASES`]), next to the calibrated parallel
+//! see [`mp_pool::exec::STARTUP_PHASES`]; the finer phases only when built
+//! with the `startup-detail` feature), next to the calibrated parallel
 //! startup limit, the CPU count and the load average. They show whether
 //! startups are slower because many start at once or because the machine is
 //! busy. The CPU time of the server process itself
@@ -433,7 +434,8 @@ impl Metrics {
             "maximapool_worker_startup_phase_seconds",
             "histogram",
             "Where worker startups spent their time, step by step (all endpoints). \
-             on_cpu, waiting_for_cpu and blocked split a forked worker's own time until ready.",
+             Built with the startup-detail feature, also by CPU use and by the forked \
+             child's own sandbox steps.",
         );
         for (phase, h) in phases {
             if h.count() > 0 {

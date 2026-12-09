@@ -211,7 +211,7 @@ which the kernel refuses once the pid namespace is unshared."
       (:join-cgroup
        (check (write-string-to (aref fds (first args)) "0")))
       (:unshare
-       (check (libc "unshare" sb-alien:int (sb-alien:int (first args)))))
+       (op-unshare (first args)))
       (:fork-pid-namespace
        (op-fork-pid-namespace (first args) (second args)))
       (:mount
@@ -318,6 +318,25 @@ reads for its startup metrics and otherwise discards."
   (format t "~&maximapool-steps start=~d end=~d~:{ ~(~a~)=~d~}~%"
           start (now-ns) (mapcar (lambda (c) (list (car c) (cdr c))) (reverse *timings*)))
   (finish-output))
+
+(defparameter *namespaces*
+  '((#x00020000 . :unshare-mnt) (#x04000000 . :unshare-uts)
+    (#x08000000 . :unshare-ipc) (#x40000000 . :unshare-net)
+    (#x20000000 . :unshare-pid) (#x02000000 . :unshare-cgroup))
+  "CLONE_NEW* flags, each with the name its own time is reported under.")
+
+(defun op-unshare (flags)
+  "Creates the namespaces in FLAGS one at a time, timing each: which of them
+takes the time is worth knowing, and separate calls create the same
+namespaces as one. Flags not listed are unshared together at the end."
+  (dolist (ns *namespaces*)
+    (when (logtest flags (car ns))
+      (timed (cdr ns)
+        (check (libc "unshare" sb-alien:int (sb-alien:int (car ns)))))
+      (setf flags (logandc2 flags (car ns)))))
+  (unless (zerop flags)
+    (timed :unshare-other
+      (check (libc "unshare" sb-alien:int (sb-alien:int flags))))))
 
 (defun child (request fds in-cgroup)
   "Becomes the worker; returns only if every step succeeded. IN-CGROUP: it

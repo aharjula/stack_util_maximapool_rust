@@ -91,7 +91,8 @@ pub struct ExecSpawner {
 /// [`STARTUP_PHASES`]).
 pub struct StartupPhases(Vec<Histogram>);
 
-/// The steps of a worker startup, as timed in [`StartupPhases`]:
+/// The steps of a worker startup, as timed in [`StartupPhases`]. Only
+/// [`BASE_PHASES`] are kept unless the `startup-detail` feature is on:
 ///
 /// - `directory`: creating the worker directory;
 /// - `confine`: preparing the sandbox (cgroup, uid, namespaces);
@@ -110,17 +111,35 @@ pub struct StartupPhases(Vec<Histogram>);
 ///   own sandbox steps, as it timed them (`child_threads` is stopping the
 ///   finalizer thread and waiting to be single-threaded; `child_mounts`
 ///   includes the mount attributes and the directory change);
+/// - `child_unshare_mnt`, `_uts`, `_ipc`, `_net`, `_pid`, `_cgroup`,
+///   `_other`: `child_unshare` by namespace, created one at a time;
 /// - `child_to_ready`: from the child's last step to its ready answer:
 ///   Maxima reading and running the setup.
-pub const STARTUP_PHASES: [&str; 18] = [
+pub const STARTUP_PHASES: &[&str] = if cfg!(feature = "startup-detail") {
+    &ALL_PHASES
+} else {
+    &BASE_PHASES
+};
+
+/// The phases kept in every build: where a startup's time goes, coarsely.
+pub const BASE_PHASES: [&str; 6] = [
     "directory",
     "confine",
     "mother_queue",
     "fork",
-    "fork_mother_on_cpu",
-    "fork_mother_waiting_for_cpu",
     "exec",
     "ready",
+];
+
+const ALL_PHASES: [&str; 25] = [
+    "directory",
+    "confine",
+    "mother_queue",
+    "fork",
+    "exec",
+    "ready",
+    "fork_mother_on_cpu",
+    "fork_mother_waiting_for_cpu",
     "on_cpu",
     "waiting_for_cpu",
     "blocked",
@@ -131,6 +150,13 @@ pub const STARTUP_PHASES: [&str; 18] = [
     "child_mounts",
     "child_other",
     "child_to_ready",
+    "child_unshare_mnt",
+    "child_unshare_uts",
+    "child_unshare_ipc",
+    "child_unshare_net",
+    "child_unshare_pid",
+    "child_unshare_cgroup",
+    "child_unshare_other",
 ];
 
 impl StartupPhases {
@@ -143,12 +169,12 @@ impl StartupPhases {
         )
     }
 
+    /// Records `d` for `phase`, if this build keeps that phase.
     fn observe(&self, phase: &str, d: Duration) {
-        let i = STARTUP_PHASES
-            .iter()
-            .position(|p| *p == phase)
-            .expect("a known phase");
-        self.0[i].observe(d);
+        debug_assert!(ALL_PHASES.contains(&phase), "unknown phase {phase}");
+        if let Some(i) = STARTUP_PHASES.iter().position(|p| *p == phase) {
+            self.0[i].observe(d);
+        }
     }
 
     /// Each phase with its histogram, in [`STARTUP_PHASES`] order.
@@ -332,7 +358,8 @@ impl ExecSpawner {
             p.observe("fork_mother_waiting_for_cpu", wait);
         }
         p.observe("ready", ready - answered);
-        if let Some((cpu, wait)) = schedstat(pid) {
+        let detail = cfg!(feature = "startup-detail");
+        if let Some((cpu, wait)) = detail.then(|| schedstat(pid)).flatten() {
             // Its life began a little before the mother answered.
             let life = ready - answered;
             p.observe("on_cpu", cpu);
@@ -357,6 +384,13 @@ impl ExecSpawner {
                 "threads" => "child_threads",
                 "join-cgroup" => "child_join_cgroup",
                 "unshare" => "child_unshare",
+                "unshare-mnt" => "child_unshare_mnt",
+                "unshare-uts" => "child_unshare_uts",
+                "unshare-ipc" => "child_unshare_ipc",
+                "unshare-net" => "child_unshare_net",
+                "unshare-pid" => "child_unshare_pid",
+                "unshare-cgroup" => "child_unshare_cgroup",
+                "unshare-other" => "child_unshare_other",
                 "fork-pid-namespace" => "child_pid_namespace",
                 "mount" | "setattr" | "chdir" => "child_mounts",
                 _ => "child_other",
@@ -395,7 +429,8 @@ impl ExecSpawner {
         let confinement = worker.confinement.as_ref().expect("confined");
         match tokio::time::timeout(self.startup_timeout, ready).await {
             Ok(Ok(Found::Marker(after))) => {
-                if let Some(steps) = child_steps(&out) {
+                if let Some(steps) = child_steps(&out).filter(|_| cfg!(feature = "startup-detail"))
+                {
                     self.record_child_steps(&steps);
                 }
                 worker.pending = after;

@@ -17,6 +17,13 @@ thiserror.workspace = true
 tracing.workspace = true
 tokio.workspace = true
 
+[features]
+# Exploratory startup metrics, for development: the startup phases split by
+# CPU use (from /proc/<pid>/schedstat) and a forked child's own sandbox
+# steps, each namespace separately. Off by default: the coarse phases tell
+# an operator where startups go; these mostly add series.
+startup-detail = []
+
 [dev-dependencies]
 tempfile.workspace = true
 tracing-subscriber.workspace = true

@@ -29,6 +29,9 @@ RHEL 8 boots with cgroup v1. It only works with `systemd.unified_cgroup_hierarch
 ```sh
 # Build (rustup's Rust, or: apt install rustc cargo build-essential)
 cargo build --release --locked -p mp-server
+# For development measurements, add --features startup-detail: the
+# startup phases also by CPU use and by the forked child's own sandbox
+# steps (each namespace separately). Many more series in /metrics.
 sudo install -m 0755 target/release/maximapool /usr/local/bin/maximapool
 
 # Configuration and endpoints
