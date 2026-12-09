@@ -89,6 +89,20 @@ pub trait Spawner: Send + Sync + 'static {
         None
     }
 
+    /// Called by the pool regularly (every controller tick) for each ready
+    /// image, with the calibrated parallel startup limit (1 while not yet
+    /// calibrated). The fork spawner adds or retires mothers here.
+    fn tend(&self, image: &Self::Image, parallel_limit: u32) {
+        let _ = (image, parallel_limit);
+    }
+
+    /// For the fork spawner: how many mothers the image has, and the share
+    /// of the last few seconds they spent forking (0 to 1).
+    fn image_mothers(&self, image: &Self::Image) -> Option<(u32, f64)> {
+        let _ = image;
+        None
+    }
+
     /// Where startups spent their time, by step, if the spawner times them.
     fn startup_phases(&self) -> Vec<(&'static str, &crate::histogram::Histogram)> {
         Vec::new()

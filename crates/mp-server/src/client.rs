@@ -209,7 +209,10 @@ fn print_status(s: &serde_json::Value) {
                 .map(|r| format!("{r:.2}"))
                 .unwrap_or_else(|| "-".into()),
             match (e["maxima"].as_str(), e["spawner"].as_str()) {
-                (Some(m), Some("fork")) => format!("{m}, forked"),
+                (Some(m), Some("fork")) => match e["pool"]["mothers"][0].as_u64() {
+                    Some(k) if k > 1 => format!("{m}, forked ({k} mothers)"),
+                    _ => format!("{m}, forked"),
+                },
                 (Some(m), _) => m.to_string(),
                 (None, _) => "-".into(),
             },

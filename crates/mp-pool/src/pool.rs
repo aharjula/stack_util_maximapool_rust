@@ -248,6 +248,9 @@ pub struct EndpointStatus {
     /// CPU time of the endpoint's image apart from its workers (the fork
     /// spawner's mother since it started): on a CPU, and waiting for one.
     pub image_cpu: Option<(Duration, Duration)>,
+    /// With the fork spawner: how many mothers the image has, and the share
+    /// of the last few seconds they spent forking.
+    pub mothers: Option<(u32, f64)>,
     /// Workers started since the endpoint was registered.
     pub spawned: u64,
     /// Requests served.
@@ -720,6 +723,10 @@ impl<S: Spawner> Pool<S> {
                         Phase::Ready(image) => self.shared.spawner.image_cpu(image),
                         _ => None,
                     },
+                    mothers: match &ep.phase {
+                        Phase::Ready(image) => self.shared.spawner.image_mothers(image),
+                        _ => None,
+                    },
                     spawned: ep.spawned,
                     served: ep.served,
                     last_spawn_error: ep.last_error.clone(),
@@ -793,6 +800,14 @@ fn tick<S: Spawner>(shared: &Arc<Shared<S>>) -> bool {
                         });
                     }
                 }
+            }
+        }
+
+        // The fork spawner's mothers: at most one per parallel startup.
+        let mothers_max = st.calibrated.unwrap_or(1);
+        for ep in st.eps.values() {
+            if let Phase::Ready(image) = &ep.phase {
+                shared.spawner.tend(image, mothers_max);
             }
         }
 

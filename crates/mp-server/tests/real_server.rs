@@ -265,6 +265,11 @@ fn serves_stack_requests() {
         m.contains("maximapool_mother_cpu_seconds_total{endpoint=\"stack\",state=\"running\"}"),
         forked
     );
+    // A few requests do not keep one mother busy: just the first.
+    assert_eq!(
+        m.contains("maximapool_mothers{endpoint=\"stack\"} 1"),
+        forked
+    );
     for phase in [
         "mother_queue",
         "fork",

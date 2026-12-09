@@ -16,7 +16,7 @@
 //!   variables) and the directory as working directory, confined through
 //!   [`mp_sandbox::Isolation::confine`]. For an SBCL image whose endpoint
 //!   enables the fork spawner, the worker is instead forked from the
-//!   endpoint's mother process ([`crate::fork::Mother`]), and the forked child
+//!   endpoint's mother process ([`crate::fork::Mothers`]), and the forked child
 //!   applies the same sandbox itself
 //!   ([`mp_sandbox::Isolation::confine_fork`]). If the mother is down, the
 //!   spawner falls back to executing the image, so the endpoint keeps
@@ -55,7 +55,7 @@
 //! uid busy. After a request this runs on a blocking thread, so the response
 //! is not delayed by it.
 
-use crate::fork::{ChildStdio, ForkError, Mother, pidfd_open, schedstat};
+use crate::fork::{ChildStdio, ForkError, Mothers, pidfd_open, schedstat};
 use crate::histogram::{Histogram, Unit};
 use crate::spawner::{ExecRequest, ExecResult, ExecStatus, SpawnError, Spawner, Worker};
 use mp_maxima::image::Manifest;
@@ -190,7 +190,7 @@ impl ExecSpawner {
                 sbcl
             };
         let mother = fork.then(|| {
-            Arc::new(Mother::new(
+            Arc::new(Mothers::new(
                 endpoint,
                 &manifest,
                 &self.tmp_dir.join(format!("{endpoint}-mother")),
@@ -274,7 +274,7 @@ impl ExecSpawner {
     async fn spawn_forked(
         &self,
         endpoint: &str,
-        mother: &Mother,
+        mother: &Arc<Mothers>,
     ) -> Result<ExecWorker, ForkFailure> {
         let started = std::time::Instant::now();
         let cleanup_dir = self.worker_dir(endpoint)?;
@@ -457,7 +457,7 @@ pub struct WorkerImage {
     pub manifest: Manifest,
     /// Set when the fork spawner is used; dropped (and so stopped) with the
     /// image.
-    mother: Option<Arc<Mother>>,
+    mother: Option<Arc<Mothers>>,
 }
 
 impl WorkerImage {
@@ -534,7 +534,18 @@ impl Spawner for ExecSpawner {
     }
 
     fn image_cpu(&self, image: &WorkerImage) -> Option<(Duration, Duration)> {
-        image.mother.as_ref()?.pid().and_then(schedstat)
+        image.mother.as_ref()?.cpu()
+    }
+
+    fn tend(&self, image: &WorkerImage, parallel_limit: u32) {
+        if let Some(m) = &image.mother {
+            m.tend(parallel_limit);
+        }
+    }
+
+    fn image_mothers(&self, image: &WorkerImage) -> Option<(u32, f64)> {
+        let m = image.mother.as_ref()?;
+        Some((m.count(), m.busy_share()))
     }
 
     fn startup_phases(&self) -> Vec<(&'static str, &Histogram)> {

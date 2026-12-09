@@ -68,6 +68,8 @@
 
 mod check;
 pub use check::ForkLauncher;
+mod mothers;
+pub use mothers::Mothers;
 
 use mp_maxima::image::Manifest;
 use mp_maxima::process::maxima_string;
@@ -216,6 +218,48 @@ impl Mother {
         (result, ForkTiming { queued, mother })
     }
 
+    /// Starts the mother now, unless it runs already or a failed start
+    /// is still waiting out its backoff.
+    pub async fn start_now(&self) -> Result<(), String> {
+        let mut state = self.state.lock().await;
+        self.ensure_running(&mut state).await.map_err(|e| match e {
+            ForkError::Down(m) | ForkError::Refused(m) => m,
+        })
+    }
+
+    async fn ensure_running(&self, state: &mut State) -> Result<(), ForkError> {
+        if state.running.is_some() {
+            return Ok(());
+        }
+        if state.retry_at.is_some_and(|t| Instant::now() < t) {
+            return Err(ForkError::Down("waiting before the next start".into()));
+        }
+        match self.start().await {
+            Ok(r) => {
+                tracing::info!(
+                    "endpoint {}: fork spawner mother started (pid {})",
+                    self.endpoint,
+                    r.pid
+                );
+                self.pid.store(r.pid, std::sync::atomic::Ordering::Relaxed);
+                state.running = Some(r);
+                state.failures = 0;
+                state.retry_at = None;
+            }
+            Err(e) => {
+                state.failures += 1;
+                let backoff = Duration::from_secs(1 << state.failures.min(6)).min(MAX_BACKOFF);
+                state.retry_at = Some(Instant::now() + backoff);
+                tracing::warn!(
+                    "endpoint {}: cannot start the fork spawner's mother: {e}; using the exec spawner, next try in {backoff:?}",
+                    self.endpoint
+                );
+                return Err(ForkError::Down(e));
+            }
+        }
+        Ok(())
+    }
+
     async fn fork_locked(
         &self,
         state: &mut State,
@@ -223,34 +267,7 @@ impl Mother {
         stdio: ChildStdio,
         exec: Option<&[String]>,
     ) -> Result<u32, ForkError> {
-        if state.running.is_none() {
-            if state.retry_at.is_some_and(|t| Instant::now() < t) {
-                return Err(ForkError::Down("waiting before the next start".into()));
-            }
-            match self.start().await {
-                Ok(r) => {
-                    tracing::info!(
-                        "endpoint {}: fork spawner mother started (pid {})",
-                        self.endpoint,
-                        r.pid
-                    );
-                    self.pid.store(r.pid, std::sync::atomic::Ordering::Relaxed);
-                    state.running = Some(r);
-                    state.failures = 0;
-                    state.retry_at = None;
-                }
-                Err(e) => {
-                    state.failures += 1;
-                    let backoff = Duration::from_secs(1 << state.failures.min(6)).min(MAX_BACKOFF);
-                    state.retry_at = Some(Instant::now() + backoff);
-                    tracing::warn!(
-                        "endpoint {}: cannot start the fork spawner's mother: {e}; using the exec spawner, next try in {backoff:?}",
-                        self.endpoint
-                    );
-                    return Err(ForkError::Down(e));
-                }
-            }
-        }
+        self.ensure_running(state).await?;
         let running = state.running.as_ref().expect("started above");
         let text = request_text(&plan, plan.fds.len(), stdio.stderr.is_some(), exec)?;
         let mut fds: Vec<RawFd> = plan.fds.iter().map(AsRawFd::as_raw_fd).collect();

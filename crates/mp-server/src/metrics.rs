@@ -27,6 +27,8 @@
 //! (`maximapool_server_cpu_seconds_total`, user and system) and of each fork
 //! spawner mother (`maximapool_mother_cpu_seconds_total`, running and
 //! waiting for a CPU) show whether either of them is what limits startups.
+//! An endpoint's mothers (`maximapool_mothers`) and the share of time they
+//! spend forking (`maximapool_mother_busy_ratio`) show when more start.
 //! Nothing here records inputs or outputs.
 
 use mp_pool::PoolStatus;
@@ -356,8 +358,9 @@ impl Metrics {
             &mut o,
             "maximapool_mother_cpu_seconds_total",
             "counter",
-            "CPU time of each fork spawner mother since it started: on a CPU \
-             (state=\"running\") and runnable but waiting for one (state=\"waiting\").",
+            "CPU time of each endpoint's fork spawner mothers since the first \
+             started, retired ones included: on a CPU (state=\"running\") and \
+             runnable but waiting for one (state=\"waiting\").",
         );
         for e in &pool.endpoints {
             if let Some((run, wait)) = e.image_cpu {
@@ -369,6 +372,34 @@ impl Metrics {
                         num(d.as_secs_f64())
                     );
                 }
+            }
+        }
+        header(
+            &mut o,
+            "maximapool_mothers",
+            "gauge",
+            "How many fork spawner mothers each endpoint has.",
+        );
+        for e in &pool.endpoints {
+            if let Some((n, _)) = e.mothers {
+                let _ = writeln!(o, "maximapool_mothers{{endpoint=\"{}\"}} {n}", esc(&e.name));
+            }
+        }
+        header(
+            &mut o,
+            "maximapool_mother_busy_ratio",
+            "gauge",
+            "Share of the last few seconds each endpoint's mothers spent forking; \
+             over half, another mother starts.",
+        );
+        for e in &pool.endpoints {
+            if let Some((_, busy)) = e.mothers {
+                let _ = writeln!(
+                    o,
+                    "maximapool_mother_busy_ratio{{endpoint=\"{}\"}} {}",
+                    esc(&e.name),
+                    num(busy)
+                );
             }
         }
         if let Some(cpu) = server_cpu() {
