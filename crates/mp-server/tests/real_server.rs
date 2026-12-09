@@ -142,43 +142,57 @@ fn start() -> Running {
         endpoint_toml.push_str(&format!("spawner = \"{spawner}\"\n"));
     }
     std::fs::write(ep.join("endpoint.toml"), endpoint_toml).unwrap();
-    // A free port.
-    let addr = TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap();
+    // The tests run in parallel. A port found free can be taken by another
+    // test's server before ours binds it; ours then exits, and the port
+    // answers, but not for us. So the server must still be running once the
+    // port opens, or it is started again on another port.
     let config = root.path().join("maximapool.toml");
-    std::fs::write(
-        &config,
-        format!(
-            "listen = \"{addr}\"\nendpoints_dir = \"endpoints\"\nstate_dir = \"state\"\n\
+    let mut tries = 0;
+    let (addr, server) = loop {
+        let addr = TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        std::fs::write(
+            &config,
+            format!(
+                "listen = \"{addr}\"\nendpoints_dir = \"endpoints\"\nstate_dir = \"state\"\n\
              tmp_dir = \"tmp\"\nadmin_socket = \"admin.sock\"\n\
              [[maxima]]\npath = \"{}\"\n[pool]\ndefault_floor = 2\n\
              [isolation]\nseparate_uids = false\nmount_namespace = false\npid_namespace = false\n\
              ipc_namespace = false\nuts_namespace = false\nnet_namespace = false\n\
              seccomp = false\ncgroups = false\n",
-            maxima.display()
-        ),
-    )
-    .unwrap();
-    let child = Command::new(env!("CARGO_BIN_EXE_maximapool"))
-        .arg("-c")
-        .arg(&config)
-        .arg("serve")
-        .stderr(Stdio::inherit())
-        .spawn()
+                maxima.display()
+            ),
+        )
         .unwrap();
-    let server = Server(child);
-    let t0 = Instant::now();
-    // A connect to a free port in the ephemeral range can connect the
-    // socket to itself; that is not the server.
-    while !TcpStream::connect(addr).is_ok_and(|s| s.local_addr().ok() != Some(addr)) {
-        assert!(
-            t0.elapsed() < Duration::from_secs(10),
-            "the port did not open"
-        );
-        std::thread::sleep(Duration::from_millis(20));
-    }
+        let child = Command::new(env!("CARGO_BIN_EXE_maximapool"))
+            .arg("-c")
+            .arg(&config)
+            .arg("serve")
+            .stderr(Stdio::inherit())
+            .spawn()
+            .unwrap();
+        let mut server = Server(child);
+        let t0 = Instant::now();
+        // A connect to a free port in the ephemeral range can connect the
+        // socket to itself; that is not the server.
+        while !TcpStream::connect(addr).is_ok_and(|s| s.local_addr().ok() != Some(addr)) {
+            assert!(
+                t0.elapsed() < Duration::from_secs(10),
+                "the port did not open"
+            );
+            if server.0.try_wait().unwrap().is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        if server.0.try_wait().unwrap().is_none() {
+            break (addr, server);
+        }
+        tries += 1;
+        assert!(tries < 5, "the server exited at start {tries} times");
+    };
     Running {
         root,
         addr,
