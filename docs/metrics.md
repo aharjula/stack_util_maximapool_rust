@@ -15,16 +15,18 @@ system before acting on them.
 | Machine | Description |
 |---|---|
 | **Large** | Bare metal: 32 CPUs, 128 GB, a desktop kernel, some unrelated load. All isolation layers. Parallel startup limit 18 (calibrated), later 24 (set by hand). |
-| **VM** | A virtual machine on the large machine: 6 CPUs, all isolation layers, limit 4. |
+| **VM** | A nested virtual machine on the large machine: 6 CPUs, all isolation layers, limit 4. |
+| **Starved VM** | The same VM while its intermediate host had too few cores for it and the load generator together (8 cores for 10–12 virtual CPUs): a deliberately CPU-starved virtual machine. |
 | **Small** | 4 CPUs, run unprivileged under `systemd-run --user`: cgroups only, limit 8. |
 
 All of them used the fork spawner with SBCL images.
 
 - **Cheap load:** closed-loop clients sending `1+1;` as fast as they get
   answers, 8–128 at a time. Each request uses a fresh worker, so this load
-  measures worker startup: evaluation takes about 2 ms.
-- **Real load:** a set of real STACK questions on the VM. Evaluation then
-  dominates, and the VM's CPUs were saturated (load average 12–16 on 6 CPUs).
+  measures worker startup: evaluation takes 1–3 ms.
+- **Real load:** a set of real STACK questions on the starved VM.
+  Evaluation then dominates, and the VM's CPUs were saturated (load average
+  12–16 on 6 CPUs).
 
 The best rates seen with the cheap load:
 
@@ -32,7 +34,8 @@ The best rates seen with the cheap load:
 |---|---|
 | Large, limit 24 | 1100–1140 |
 | Large, limit 18 | 1040 |
-| VM | 160–186 |
+| VM | 418–435 (at its limit of 4: 4 / ~9 ms) |
+| Starved VM | 160–186 |
 | Small | 335–370 |
 
 ## Reading the metrics
@@ -128,8 +131,9 @@ because a ready worker is waiting.
   - large machine, limit 24: means of 9 / 51 / 106 ms at 16 / 64 / 128
     clients (p99 25 / 99 / 248 ms);
   - large machine, limit 18: 8 / 48 ms at 16 / 64 clients;
-  - VM: 24 / 71 / 152 ms at 8 / 16 / 32 clients; 320–354 ms under the real
-    load.
+  - VM: 16 / 34 / 72 / 144 ms at 8 / 16 / 32 / 64 clients;
+  - starved VM: 24 / 71 / 152 ms at 8 / 16 / 32 clients; 320–354 ms under
+    the real load.
 
 **Outside:** a wait of more than a few milliseconds outside a load test
 means requests arrive faster than workers start. That can be a burst the
@@ -143,7 +147,7 @@ tell these apart.
 Time the worker spent evaluating, from handing over the request to
 receiving the result.
 
-**Seen:** 2.0–3.0 ms mean for `1+1;` (p50 1.2, p99 10 ms on the large
+**Seen:** 1.0–3.0 ms mean for `1+1;` (p50 1.2, p99 10 ms on the large
 machine). Real STACK questions take far longer, typically tens to hundreds
 of milliseconds, depending on the question.
 
@@ -307,17 +311,20 @@ standard build has six phases:
 
 **Seen (means, p99 in brackets, in ms):**
 
-| Phase | Large, limit 24 | Large, limit 18 | VM | VM, real load |
-|---|---|---|---|---|
-| `directory` | 0.1 | 0.1 | 0.1 | — |
-| `confine` | 8.4 (21) | 4.5 (15) | 1.3 (17–21) | — |
-| `mother_queue` | 0.4–0.9 (5–9) | 0.2 | 0.0–0.3 (0.2–7) | 42–49 (640–700) |
-| `fork` | 4.0 (13) | 3.7 (10–11) | 7.6–8.2 (60–65) | 37–50 (450–560) |
-| `ready` | 4.9 (10) | 4.7 (10) | 9.2–9.8 (61–69) | 66–81 (700+) |
+| Phase | Large, limit 24 | Large, limit 18 | VM | Starved VM | Starved VM, real load |
+|---|---|---|---|---|---|
+| `directory` | 0.1 | 0.1 | 0.0 (0.6) | 0.1 | — |
+| `confine` | 8.4 (21) | 4.5 (15) | 0.4 (3–3.6) | 1.3 (17–21) | — |
+| `mother_queue` | 0.4–0.9 (5–9) | 0.2 | 0.1 (1.9) | 0.0–0.3 (0.2–7) | 42–49 (640–700) |
+| `fork` | 4.0 (13) | 3.7 (10–11) | 3.0–3.2 (9.4) | 7.6–8.2 (60–65) | 37–50 (450–560) |
+| `ready` | 4.9 (10) | 4.7 (10) | 3.9–4.1 (9.9) | 9.2–9.8 (61–69) | 66–81 (700+) |
 
 The real-load column was measured before later improvements (several
 mothers, one network namespace per mother); it shows the shape of a
-CPU-starved machine rather than current values.
+CPU-starved machine rather than current values. The starved VM's long
+tails, against the same VM's p99 of 10 ms once its host had enough cores,
+show what a host short of CPUs does: look for steal time (`st` in `top` or
+`vmstat`) inside a virtual machine whose startups have tails like these.
 
 **Outside:**
 
@@ -405,8 +412,8 @@ The CPU time of the endpoint's mothers, retired ones included.
 but waiting for one.
 
 **Seen (as `rate()`, in cores):** large machine at 1100/s, 2.5 running and
-0.5 waiting; about 2.2 ms of mother CPU per fork. VM: 0.55 running and 0.4
-waiting.
+0.5 waiting; about 2.2 ms of mother CPU per fork. VM at 430/s: 0.66
+running and 0.4 waiting. Starved VM at 170/s: 0.55 running and 0.4 waiting.
 
 **Outside:** `waiting` approaching `running` means the CPUs are saturated,
 and startups will be slower than the machine could manage otherwise.
@@ -418,12 +425,13 @@ and startups will be slower than the machine could manage otherwise.
 CPU time of the server process itself, not of its workers or mothers, in
 `user` and `system` (kernel) mode.
 
-**Seen (as `rate()`):** about 4 ms of CPU per startup, over 90 % of it in
+**Seen (as `rate()`):** 2.5–5 ms of CPU per startup, 85–92 % of it in
 the kernel (creating cgroups and directories, process handling): 4.6 cores
-at 1100/s on the large machine, 0.8–0.9 cores at 170/s on the VM. Near
+at 1100/s on the large machine, 1.05 cores at 430/s on the VM, and 0.8–0.9
+cores at 170/s on the starved VM. Near
 zero when idle.
 
-**Outside:** much more per startup than 4 ms, especially in `system` mode,
+**Outside:** much more per startup than 5 ms, especially in `system` mode,
 suggests kernel work that grows with the machine's size (an earlier
 version scanned `/proc` at every worker teardown and spent 20–30 ms per
 startup). Much `user` time would be the server's own code: worth
@@ -433,7 +441,7 @@ reporting.
 
 Threads of the server process.
 
-**Seen:** about 30 when idle. 30–40 under load on the VM, and 60–200 on
+**Seen:** about 30 when idle. 18–40 under load on the VM, and 60–200 on
 the large machine, where blocking work (cgroup and file operations) runs
 on extra threads.
 
@@ -448,8 +456,8 @@ The system's load average, and the CPUs available to the server (the CPUs
 it may run on, reduced to its cgroup's CPU quota if it has one).
 
 **Seen:** under the cheap load, 46–56 on the large machine's 32 CPUs (with
-the load generator on the same hardware), and 12–17 on the VM's 6. Under
-the real load, 12–16 on the VM.
+the load generator on the same hardware), 11–13 on the VM's 6, and 12–17
+on the starved VM's. Under the real load, 12–16 on the starved VM.
 
 **Outside:** a load average well above the CPU count means runnable
 processes wait for CPUs. Every startup and evaluation then takes longer,
