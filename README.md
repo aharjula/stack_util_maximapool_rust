@@ -235,6 +235,8 @@ better-isolated and better-tested option.
   every configuration key, with its default.
 - [`packaging/endpoint.example.toml`](packaging/endpoint.example.toml):
   every per-endpoint setting.
+- [`docs/metrics.md`](docs/metrics.md): every metric at `/metrics`, the
+  values seen on test machines, and what an unusual value suggests.
 - The source documentation, built with `cargo doc --workspace --no-deps --open`.
   - How a request is processed, step by step: the `mp-server` crate and its
     `http` module.
