@@ -432,6 +432,28 @@ No manual pool-size tuning.
   first N+2 that is ≥15% slower than N, which gives limit N. The pools fill
   normally meanwhile. The result is persisted in the state dir as a starting
   point for the next boot.
+- **Calibration maximum (2026-12-11):** the search stops at 0.8 batches per
+  CPU, rounded, at least 2 (`calibration_max`); the last step lands on it
+  even when it is odd. Before, the maximum was 32. On a 6-CPU VM the
+  calibration found no slowdown up to 32, probably because warm file caches
+  made its startups cheap. Under a cheap load (`1+1;`, 8–64 clients), the
+  same VM gave:
+
+  | Limit | Startups/s | Evaluation, mean |
+  |---|---|---|
+  | 4 | 418–435 | 1.0 ms |
+  | 5 | 468–493 | 1.3 ms |
+  | 6 | 479–495 | 1.8 ms |
+  | 8 | 500–520 | 2.8 ms |
+  | 12 | 492–554 | 1.8–4.8 ms |
+  | 32 | 500–522 | 1.8–5.0 ms; startups wait 40–50 ms for a mother |
+
+  Throughput stops growing at 5 (0.83 per CPU). Higher limits only take CPU
+  from evaluations. On the 32-CPU machine, 24 (0.75 per CPU) gave 9 % more
+  than 18, with the sandbox setup twice as slow. A limit in
+  `calibration.json` is never capped, whether set by hand or saved earlier:
+  other hardware (SMT, fast IO) may do better than the x86 machines this
+  was measured on.
 - **No runtime adaptation (changed 2026-12-08):** the calibrated limit stays
   fixed. The first design cut the limit when startups ran more than 15 % above a
   baseline (the median of the first five startups) and raised it when they stayed

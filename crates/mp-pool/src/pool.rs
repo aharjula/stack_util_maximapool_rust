@@ -44,7 +44,10 @@
 //!    Once, on the first ready image, the limit is calibrated: batches of 2,
 //!    4, 6, ... workers are started (three times each), and the first batch
 //!    size whose median startup is at least 15 % (and 5 ms) slower than the
-//!    previous one ends the search. The result is saved in the state
+//!    previous one ends the search. The search goes no further than 0.8
+//!    batches per CPU ([`calibration_max`]): beyond that, measured loads only
+//!    got slower evaluations, while warm caches made calibration startups
+//!    look cheap. The result is saved in the state
 //!    directory and reused at the next start. The limit then stays fixed.
 //!    It used to adapt to startup times measured in service, but those vary
 //!    far more on their own (a single forked startup may take 20 ms or
@@ -144,6 +147,21 @@ pub struct PoolSettings {
     pub calibration_file: Option<PathBuf>,
 }
 
+/// The largest parallel startup limit the calibration tries with `cpus`
+/// CPUs: 0.8 per CPU, rounded, at least 2.
+///
+/// The calibration stops at the first batch size that makes startups
+/// slower, but warm file caches can hide that: on a 6-CPU machine it found
+/// no slowdown up to 32. Measured under load there, the throughput stopped
+/// growing at 5 (0.83 per CPU); 6 and 8 only made evaluations slower
+/// (1.3 ms at 5, 1.8 at 6, 2.8 at 8) and 32 made each startup wait for the
+/// mothers. On a 32-CPU machine 24 (0.75 per CPU) gave 9 % more than 18,
+/// with the sandbox setup twice as slow. A limit saved in
+/// `calibration.json`, by hand or by an earlier calibration, is not capped.
+pub fn calibration_max(cpus: u32) -> u32 {
+    ((cpus * 4 + 2) / 5).max(2)
+}
+
 impl PoolSettings {
     /// Settings from the global configuration. A limit saved by an earlier
     /// calibration in `<state_dir>/calibration.json` is used as the start.
@@ -164,7 +182,11 @@ impl PoolSettings {
             default_worker_memory: 256 << 20,
             calibration: match saved {
                 Some(l) => Calibration::Fixed(l),
-                None => Calibration::Run { max: 32 },
+                None => Calibration::Run {
+                    max: calibration_max(
+                        std::thread::available_parallelism().map_or(1, |n| n.get() as u32),
+                    ),
+                },
             },
             calibration_file: Some(file),
         }
@@ -1134,17 +1156,19 @@ fn calibrate<S: Spawner>(
                 finish_calibration(st, set, prev_n, "slowdown measured");
                 return;
             }
-            if cur_n + 2 > max_n {
+            if cur_n >= max_n {
                 finish_calibration(st, set, cur_n, "reached the calibration maximum");
                 return;
             }
+            // The last step lands on the maximum, odd or not.
+            let next = (cur_n + 2).min(max_n);
             let name = endpoint.clone();
             *previous = Some((cur_n, m));
-            *n = cur_n + 2;
-            *outstanding = cur_n + 2;
+            *n = next;
+            *outstanding = next;
             *round = 1;
             results.clear();
-            if !start_batch(st, &name, cur_n + 2, launches) {
+            if !start_batch(st, &name, next, launches) {
                 finish_calibration(st, set, cur_n, "not enough memory for a larger batch");
             }
         }

@@ -209,6 +209,27 @@ async fn calibration_finds_the_core_count() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn calibration_stops_at_an_odd_maximum() {
+    // 100 fake cores: no batch is ever slower, so only the maximum ends the
+    // search. The steps are 2, 4, then 5, not 6.
+    let fake = Fake::new(100, Duration::from_secs(1), 100 * MIB, 1 << 40);
+    let p = pool(&fake, settings(Calibration::Run { max: 5 }, 4, 100 * MIB));
+    p.set_ready("e", "img".into(), None);
+    wait(60.0).await;
+    let st = p.status();
+    assert!(!st.calibrating);
+    assert_eq!(st.parallel_limit, 5);
+    p.shutdown();
+}
+
+#[test]
+fn the_calibration_maximum_is_0_8_per_cpu() {
+    use mp_pool::pool::calibration_max;
+    let got: Vec<u32> = [1, 2, 4, 6, 8, 16, 32, 64].map(calibration_max).to_vec();
+    assert_eq!(got, [2, 2, 3, 5, 6, 13, 26, 51]);
+}
+
+#[tokio::test(start_paused = true)]
 async fn queueing_failures_and_unknown_endpoints() {
     let fake = Fake::new(100, Duration::from_secs(2), 100 * MIB, 1 << 40);
     let mut s = settings(Calibration::Fixed(4), 2, 100 * MIB);

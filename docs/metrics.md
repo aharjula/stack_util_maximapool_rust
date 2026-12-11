@@ -275,6 +275,10 @@ How many workers may start at once, the value the calibration found, and
 **Seen:** large machine 18 (raised to 24 by hand), VM 4, small machine 8.
 Calibration takes a few seconds.
 
+The calibration tries at most 0.8 parallel startups per CPU (5 on 6 CPUs,
+26 on 32): beyond that, the test machines got no more throughput, only
+slower evaluations. A limit set by hand in `calibration.json` may be higher.
+
 **Outside:** a limit of 1 or 2 on a large machine means the calibration
 ran while the machine was busy. The result is saved in
 `state_dir/calibration.json`; delete that file and restart to calibrate
