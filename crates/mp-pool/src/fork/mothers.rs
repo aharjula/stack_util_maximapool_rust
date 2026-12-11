@@ -232,7 +232,9 @@ impl Mothers {
         }
         let n = inner.slots.len() as u32;
         let busy = inner.window_busy.as_secs_f64();
-        inner.share = busy / (elapsed.as_secs_f64() * f64::from(n));
+        // A fork counts in the window it ends in, all of it, so a saturated
+        // window can come out a little over 1.
+        inner.share = (busy / (elapsed.as_secs_f64() * f64::from(n))).min(1.0);
         // Forks a second the mothers could answer if all were busy.
         let capacity = (inner.window_forks >= MIN_FORKS && busy > 0.0)
             .then(|| f64::from(n) * f64::from(inner.window_forks) / busy);
