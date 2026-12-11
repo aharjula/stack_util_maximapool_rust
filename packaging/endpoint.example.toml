@@ -1,0 +1,61 @@
+# endpoint.toml: the optional settings of one endpoint.
+#
+# An endpoint is a directory below endpoints_dir (/etc/maximapool/endpoints),
+# served at /<directory name>/. It needs only its STACK sources, as stack/
+# (a copy of qtype_stack or a symlink to one); this file is optional and
+# every setting in it has a default. Copy it into the endpoint directory as
+# endpoint.toml and uncomment what you need. Unknown keys are rejected.
+#
+# After a change, `maximapool reload <name>` applies it. Authentication, the
+# timeout cap and the floor apply at once. The other settings change what
+# the endpoint's image is built from: the endpoint is rebuilt, its ready
+# workers are dropped, and requests wait (up to the queue wait limit) until
+# the new image is ready. The old image is never used again.
+
+# --- What the image is built from ---------------------------------------
+
+# The Maxima version. Default: the highest version that is both installed
+# (the [[maxima]] entries of maximapool.toml) and supported by this
+# endpoint's STACK version.
+# maxima_version = "5.47.0"
+
+# The Lisp, when a version is installed on several. Default: SBCL, then
+# CLISP, then GCL. Only SBCL images can use the fork spawner.
+# lisp = "sbcl"
+
+# The Maxima libraries every worker loads. Default: STACK's own list
+# (stats, distrib, descriptive, simplex). Setting this replaces the list.
+# maxima_libraries = ["stats", "distrib", "descriptive", "simplex"]
+
+# gnuplot for this endpoint's plots, instead of the global `gnuplot`. A bare
+# name is looked up in PATH.
+# gnuplot = "/usr/bin/gnuplot"
+
+# How workers are started, instead of the global pool.spawner. "fork" (the
+# default) forks them from a running copy of the image: a few milliseconds
+# and a few MB each. "exec" starts each from scratch. Non-SBCL images
+# always use exec.
+# spawner = "fork"
+
+# --- Pool and limits -------------------------------------------------------
+
+# Ready workers kept even when the endpoint is idle, instead of
+# pool.default_floor. A busy endpoint gets more; this is the minimum.
+# floor = 4
+
+# The longest timeout a request may ask for, instead of
+# limits.max_request_timeout. A request asking for more gets this.
+# max_request_timeout = "20s"
+
+# --- Authentication ----------------------------------------------------
+
+# HTTP Basic authentication: user names and password hashes. Without this
+# section the endpoint is open, which is fine on a closed network between
+# STACK and MaximaPool. Make a hash with, for example,
+#   htpasswd -nbB stack 'the password' | cut -d: -f2
+# (bcrypt), or with any argon2 tool ($argon2id$...). In STACK, put the user
+# and password, as user:password, in the setting "Server username:password"
+# (next to the Maxima server URL). Use TLS or a closed network: Basic
+# authentication sends the password with every request.
+# [auth.users]
+# stack = "$2y$10$REPLACE-WITH-THE-HASH-FROM-htpasswd"

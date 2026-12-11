@@ -125,6 +125,25 @@ An endpoint is a directory below `/etc/maximapool/endpoints`, served at
     maximalocal.mac      optional, see below
 ```
 
+[`packaging/endpoint.example.toml`](packaging/endpoint.example.toml)
+describes every `endpoint.toml` setting; copy it into the endpoint
+directory as `endpoint.toml` and uncomment what you need. For example,
+to pin Maxima 5.47.0 and require a password:
+
+```sh
+sudo install -m 0644 packaging/endpoint.example.toml /etc/maximapool/endpoints/stack-4.9/endpoint.toml
+```
+
+```toml
+maxima_version = "5.47.0"
+
+[auth.users]
+stack = "$2y$10$..."   # from: htpasswd -nbB stack 'the password' | cut -d: -f2
+```
+
+In STACK, the same user and password go into *Server username:password*
+as `stack:the password`.
+
 The STACK source code is all an endpoint needs. STACK configures its
 Maxima library through a file, `maximalocal.mac`, which a STACK site
 writes from PHP. MaximaPool generates the same file from the STACK source
@@ -214,6 +233,8 @@ better-isolated and better-tested option.
   - The smoke test.
 - [`packaging/maximapool.example.toml`](packaging/maximapool.example.toml):
   every configuration key, with its default.
+- [`packaging/endpoint.example.toml`](packaging/endpoint.example.toml):
+  every per-endpoint setting.
 - The source documentation, built with `cargo doc --workspace --no-deps --open`.
   - How a request is processed, step by step: the `mp-server` crate and its
     `http` module.
